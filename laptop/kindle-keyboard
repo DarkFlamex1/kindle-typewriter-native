@@ -1,0 +1,381 @@
+#!/usr/bin/env python3
+"""Make this laptop a Bluetooth keyboard. Keys go out while the window has focus."""
+import argparse
+import os
+import pathlib
+import socket
+import struct
+import subprocess
+import tempfile
+import threading
+
+import gi
+
+gi.require_version("Gtk", "4.0")
+from gi.repository import Gio, GLib, Gtk  # noqa: E402
+
+import hid  # noqa: E402
+
+HERE = pathlib.Path(__file__).resolve().parent
+LAST_HOST = pathlib.Path(GLib.get_user_config_dir()) / "kindle-keyboard" / "host"
+HID_UUID = "00001124-0000-1000-8000-00805f9b34fb"
+AGENT = """<node><interface name="org.bluez.Agent1">
+<method name="Release"/><method name="Cancel"/>
+<method name="RequestConfirmation"><arg type="o" direction="in"/><arg type="u" direction="in"/></method>
+<method name="RequestAuthorization"><arg type="o" direction="in"/></method>
+<method name="AuthorizeService"><arg type="o" direction="in"/><arg type="s" direction="in"/></method>
+<method name="RequestPinCode"><arg type="o" direction="in"/><arg type="s" direction="out"/></method>
+<method name="RequestPasskey"><arg type="o" direction="in"/><arg type="u" direction="out"/></method>
+</interface></node>"""
+PROFILE = """<node><interface name="org.bluez.Profile1">
+<method name="Release"/>
+<method name="NewConnection"><arg type="o" direction="in"/><arg type="h" direction="in"/><arg type="a{sv}" direction="in"/></method>
+<method name="RequestDisconnection"><arg type="o" direction="in"/></method>
+</interface></node>"""
+
+
+def log(*args):
+    print(*args, flush=True)
+
+
+class Link:
+    """The two HID channels to the Kindle."""
+
+    def __init__(self, on_change):
+        self.on_change = on_change
+        self.keyboard = hid.Keyboard()
+        self.control = self.interrupt = None
+        self.address = None
+
+    @property
+    def up(self):
+        return self.interrupt is not None
+
+    def listen(self, control, interrupt):
+        for listener, name in ((control, "control"), (interrupt, "interrupt")):
+            listener.setblocking(False)
+            GLib.io_add_watch(listener.fileno(), GLib.IO_IN, self._accept, listener, name)
+
+    def _accept(self, _fd, _cond, listener, name):
+        conn, (address, *_rest) = listener.accept()
+        log(f"{name} channel opened by {address}")
+        if name == "interrupt" and address != self.address:
+            conn.close()
+        else:
+            self.attach(name, conn, address)
+        return True
+
+    def attach(self, name, conn, address):
+        if name == "control":
+            self.close()
+            self.address = address
+        conn.setblocking(False)
+        setattr(self, name, conn)
+        GLib.io_add_watch(conn.fileno(), GLib.IO_IN | GLib.IO_HUP | GLib.IO_ERR, self._readable, conn, name)
+        self.on_change()
+
+    def _readable(self, _fd, _cond, conn, name):
+        if getattr(self, name) is not conn:
+            return False
+        try:
+            message = conn.recv(1024)
+        except BlockingIOError:
+            return True
+        except OSError:
+            message = b""
+        if not message:
+            log(f"{name} channel closed")
+            self.close()
+            return False
+        if name == "control":
+            reply, hang_up = hid.control_reply(message, self.keyboard)
+            log("control", message.hex(), "->", reply and reply.hex())
+            if reply:
+                conn.send(reply)
+            if hang_up:
+                self.close()
+                return False
+        return True
+
+    def close(self):
+        was_open = self.control or self.interrupt
+        for conn in (self.interrupt, self.control):
+            if conn:
+                conn.close()
+        self.control = self.interrupt = self.address = None
+        self.keyboard = hid.Keyboard()
+        if was_open:
+            self.on_change()
+
+    def send(self, report):
+        if report and self.interrupt:
+            try:
+                self.interrupt.send(report)
+            except BlockingIOError:
+                log("radio is behind, dropped a report")
+            except OSError as e:
+                log("send failed:", e)
+                self.close()
+
+
+class App(Gtk.Application):
+    def __init__(self, text, rate):
+        super().__init__(application_id="io.github.darkflamex1.KindleKeyboard")
+        self.text, self.rate = text, rate
+        self.link = Link(self.changed)
+        self.adapter = None
+        self.address = None
+        self.connecting = False
+        self.registered = False
+        self.ready = False
+        self.failure = None
+
+    def do_activate(self):
+        if self.props.active_window:
+            return self.props.active_window.present()
+        self.bus = Gio.bus_get_sync(Gio.BusType.SYSTEM)
+        self.host = LAST_HOST.read_text().strip() if LAST_HOST.exists() else None
+        self.window = Gtk.ApplicationWindow(application=self, title="Kindle keyboard",
+                                            default_width=520, default_height=260)
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12, valign=Gtk.Align.CENTER,
+                      margin_start=24, margin_end=24)
+        self.title = Gtk.Label(css_classes=["title-1"], wrap=True)
+        self.detail = Gtk.Label(wrap=True, justify=Gtk.Justification.CENTER)
+        box.append(self.title)
+        box.append(self.detail)
+        self.window.set_child(box)
+        keys = Gtk.EventControllerKey(propagation_phase=Gtk.PropagationPhase.CAPTURE)
+        keys.connect("key-pressed", lambda _c, _v, code, _m: self.key(code, True))
+        keys.connect("key-released", lambda _c, _v, code, _m: self.key(code, False))
+        self.window.add_controller(keys)
+        self.window.connect("notify::is-active", self.focus)
+        self.changed()
+        self.window.present()
+        self.start_helper()
+
+    # Keys
+
+    def key(self, code, down):
+        self.link.send(self.link.keyboard.key(code - 8, down))
+        return True
+
+    def focus(self, *_):
+        if not self.window.props.is_active:
+            # Otherwise a key held while switching windows repeats forever.
+            self.link.send(self.link.keyboard.release_all())
+        self.changed()
+
+    def type_text(self):
+        steps = []
+        for c in self.text:
+            if c in hid.CHARS:
+                code, shift = hid.CHARS[c]
+                steps += [(hid.SHIFT, True)] * shift + [(code, True), (code, False)] + [(hid.SHIFT, False)] * shift
+        self.text = None
+
+        def step():
+            while steps and self.link.up:
+                code, down = steps.pop(0)
+                self.link.send(self.link.keyboard.key(code, down))
+                if down and code != hid.SHIFT:
+                    return True
+            return False
+        GLib.timeout_add(int(1000 / self.rate), step)
+
+    # Bluetooth
+
+    def start_helper(self):
+        folder = tempfile.mkdtemp(prefix="kindle-keyboard-", dir=GLib.get_user_runtime_dir())
+        path = os.path.join(folder, "socket")
+        server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        server.bind(path)
+        server.listen(1)
+        helper = subprocess.Popen(["pkexec", str(HERE / "bluetooth-keyboard-mode"), path])
+
+        def wait():
+            server.settimeout(0.5)
+            result = None
+            while result is None and helper.poll() is None:
+                try:
+                    self.helper_socket, _ = server.accept()
+                    data, fds, _, _ = socket.recv_fds(self.helper_socket, 16, 2)
+                    result = fds if data and len(fds) == 2 else []
+                except TimeoutError:
+                    pass
+            server.close()
+            os.unlink(path)
+            os.rmdir(folder)
+            GLib.idle_add(self.helper_ready, result or [])
+        threading.Thread(target=wait, daemon=True).start()
+
+    def helper_ready(self, fds):
+        if not fds:
+            self.failure = "Bluetooth couldn't switch to keyboard mode. Close this window and try again."
+            self.changed()
+            return
+        channels = [socket.socket(socket.AF_BLUETOOTH, socket.SOCK_SEQPACKET, socket.BTPROTO_L2CAP, fileno=fd)
+                    for fd in fds]
+        self.link.listen(*channels)
+        self.channels = channels
+        self.tries = 0
+        GLib.timeout_add(250, self.find_adapter)
+
+    def call(self, path, interface, method, args=None):
+        return self.bus.call_sync("org.bluez", path, interface, method, args, None, Gio.DBusCallFlags.NONE, 5000, None)
+
+    def set_adapter(self, name, kind, value):
+        self.call(self.adapter, "org.freedesktop.DBus.Properties", "Set",
+                  GLib.Variant("(ssv)", ("org.bluez.Adapter1", name, GLib.Variant(kind, value))))
+
+    def find_adapter(self):
+        self.tries += 1
+        try:
+            objects = self.call("/", "org.freedesktop.DBus.ObjectManager", "GetManagedObjects").unpack()[0]
+            self.adapter, props = next((p, i["org.bluez.Adapter1"]) for p, i in objects.items()
+                                       if "org.bluez.Adapter1" in i)
+            self.address = props["Address"]
+            self.export("/kindlekeyboard/profile", PROFILE, self.profile_call)
+            self.export("/kindlekeyboard/agent", AGENT, self.agent_call)
+            if not self.registered:
+                self.call("/org/bluez", "org.bluez.ProfileManager1", "RegisterProfile", GLib.Variant("(osa{sv})", (
+                    "/kindlekeyboard/profile", HID_UUID, {
+                        "ServiceRecord": GLib.Variant("s", hid.SDP_RECORD), "Role": GLib.Variant("s", "server"),
+                        "RequireAuthentication": GLib.Variant("b", False),
+                        "RequireAuthorization": GLib.Variant("b", False)})))
+                self.call("/org/bluez", "org.bluez.AgentManager1", "RegisterAgent",
+                          GLib.Variant("(os)", ("/kindlekeyboard/agent", "NoInputNoOutput")))
+                self.registered = True
+            self.call("/org/bluez", "org.bluez.AgentManager1", "RequestDefaultAgent",
+                      GLib.Variant("(o)", ("/kindlekeyboard/agent",)))
+            self.set_adapter("Powered", "b", True)
+            self.set_adapter("DiscoverableTimeout", "u", 0)
+            self.set_adapter("Pairable", "b", True)
+            self.set_adapter("Discoverable", "b", True)
+        except (GLib.Error, StopIteration) as e:
+            log("Bluetooth is not ready:", e)
+            if self.tries < 20:
+                return True
+            self.failure = f"Bluetooth didn't start: {e}"
+            self.changed()
+            return False
+        log("ready as", self.address)
+        self.ready = True
+        self.changed()
+        GLib.timeout_add_seconds(5, self.reconnect)
+        return False
+
+    exported = ()
+
+    def export(self, path, xml, handler):
+        if path not in self.exported:
+            node = Gio.DBusNodeInfo.new_for_xml(xml)
+            self.bus.register_object(path, node.interfaces[0], handler, None, None)
+            self.exported += (path,)
+
+    def profile_call(self, _bus, _sender, _path, _iface, method, _args, invocation):
+        log("profile", method)
+        invocation.return_value(None)
+
+    def agent_call(self, _bus, _sender, _path, _iface, method, args, invocation):
+        log("agent", method)
+        if method in ("Release", "Cancel"):
+            return invocation.return_value(None)
+        device = args.unpack()[0]
+        address = device.rsplit("dev_", 1)[-1].replace("_", ":")
+        if method in ("RequestConfirmation", "RequestAuthorization", "AuthorizeService"):
+            if address == self.host:
+                return invocation.return_value(None)
+            return self.ask(device, address, invocation)
+        invocation.return_dbus_error("org.bluez.Error.Rejected", "Not supported")
+
+    def ask(self, device, address, invocation):
+        try:
+            name = self.call(device, "org.freedesktop.DBus.Properties", "Get",
+                             GLib.Variant("(ss)", ("org.bluez.Device1", "Alias"))).unpack()[0]
+        except GLib.Error:
+            name = address
+        dialog = Gtk.AlertDialog(message=f"Pair with {name}?", detail=f"{address} will receive what you type here.",
+                                 buttons=["Cancel", "Pair"], cancel_button=0, default_button=0)
+
+        def answered(d, result):
+            try:
+                yes = d.choose_finish(result) == 1
+            except GLib.Error:
+                yes = False
+            if yes:
+                self.host = address
+                invocation.return_value(None)
+            else:
+                invocation.return_dbus_error("org.bluez.Error.Rejected", "Declined")
+        dialog.choose(self.window, None, answered)
+
+    def paired(self):
+        path = f"{self.adapter}/dev_{self.host.replace(':', '_')}"
+        try:
+            return self.call(path, "org.freedesktop.DBus.Properties", "Get",
+                             GLib.Variant("(ss)", ("org.bluez.Device1", "Paired"))).unpack()[0]
+        except GLib.Error:
+            return False
+
+    def reconnect(self):
+        """Keyboards call the host back. The Kindle won't look for us by itself."""
+        if self.host and not self.link.control and not self.connecting and self.paired():
+            self.connecting = True
+            threading.Thread(target=self.dial, args=(self.host,), daemon=True).start()
+        return True
+
+    def dial(self, host):
+        channels = []
+        try:
+            for psm in (17, 19):
+                s = socket.socket(socket.AF_BLUETOOTH, socket.SOCK_SEQPACKET, socket.BTPROTO_L2CAP)
+                channels.append(s)
+                s.setsockopt(274, 4, struct.pack("BB", 2, 0))  # encrypted links only
+                s.settimeout(10)
+                s.connect((host, psm))
+        except OSError as e:
+            log("calling the Kindle failed:", e)
+            for s in channels:
+                s.close()
+            channels = []
+        GLib.idle_add(self.dialed, host, channels)
+
+    def dialed(self, host, channels):
+        self.connecting = False
+        if channels and self.link.control:
+            for s in channels:
+                s.close()
+        elif channels:
+            self.link.attach("control", channels[0], host)
+            self.link.attach("interrupt", channels[1], host)
+
+    # Window
+
+    def changed(self):
+        if self.link.up:
+            self.host = self.link.address
+            LAST_HOST.parent.mkdir(parents=True, exist_ok=True)
+            LAST_HOST.write_text(self.host)
+            active = self.window.props.is_active
+            title = "Typing on the Kindle" if active else "Paused"
+            detail = "Keys go to the Kindle while this window has focus." if active else "Click here to type."
+            if self.text:
+                GLib.timeout_add_seconds(3, lambda: self.text and self.type_text())
+        elif self.failure:
+            title, detail = "Not running", self.failure
+        elif self.ready:
+            title = "Waiting for the Kindle"
+            detail = f"Open Typewriter on the Kindle. This keyboard is {self.address}."
+        else:
+            title = "Starting"
+            detail = "Bluetooth restarts in keyboard mode. Other Bluetooth devices disconnect until you close this window."
+        self.title.set_label(title)
+        self.detail.set_label(detail)
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--type", metavar="TEXT", help="type this once connected, for testing")
+    parser.add_argument("--rate", type=float, default=10, help="keys a second for --type (default 10)")
+    options = parser.parse_args()
+    App(options.type, options.rate).run([])

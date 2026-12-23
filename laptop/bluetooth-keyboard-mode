@@ -1,0 +1,66 @@
+#!/usr/bin/python3 -I
+"""Root half of kindle-keyboard. Puts Bluetooth into keyboard mode until the
+app that started it goes away, then puts everything back.
+
+BlueZ normally owns the two HID channels and calls this computer a laptop. This
+restarts it without its input and audio plugins and with the device class of a
+keyboard, opens the channels, and hands them to the app. All settings are in
+/run, so even a crash can't make them outlive a reboot.
+"""
+import os
+import pathlib
+import signal
+import socket
+import struct
+import subprocess
+import sys
+
+CONFIG = pathlib.Path("/run/kindle-keyboard.conf")
+DROP_IN = pathlib.Path("/run/systemd/system/bluetooth.service.d/kindle-keyboard.conf")
+SOL_BLUETOOTH, BT_SECURITY, BT_SECURITY_MEDIUM = 274, 4, 2
+
+
+def restart():
+    subprocess.run(["/usr/bin/systemctl", "daemon-reload"], check=True)
+    subprocess.run(["/usr/bin/systemctl", "restart", "bluetooth.service"], check=True)
+
+
+def listen(psm):
+    s = socket.socket(socket.AF_BLUETOOTH, socket.SOCK_SEQPACKET, socket.BTPROTO_L2CAP)
+    # Only encrypted links, so only paired devices, get in.
+    s.setsockopt(SOL_BLUETOOTH, BT_SECURITY, struct.pack("BB", BT_SECURITY_MEDIUM, 0))
+    s.bind(("00:00:00:00:00:00", psm))
+    s.listen(1)
+    return s
+
+
+def main():
+    if os.geteuid() != 0 or len(sys.argv) != 2:
+        sys.exit("kindle-keyboard starts this by itself")
+    app = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    app.connect(sys.argv[1])
+    uid = struct.unpack("3i", app.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))[1]
+    if str(uid) != os.environ.get("PKEXEC_UID"):
+        sys.exit("the socket belongs to another user")
+    for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+        signal.signal(sig, lambda *_: sys.exit(0))
+    try:
+        CONFIG.write_text("[General]\nName = Laptop Keyboard\nClass = 0x000540\n")
+        DROP_IN.parent.mkdir(parents=True, exist_ok=True)
+        DROP_IN.write_text("[Service]\nExecStart=\nExecStart=/usr/lib/bluetooth/bluetoothd "
+                           f"--configfile={CONFIG} --noplugin=input,hostname,a2dp,avrcp,bap,midi\n")
+        restart()
+        channels = [listen(17), listen(19)]
+        socket.send_fds(app, [b"ready"], [c.fileno() for c in channels])
+        for c in channels:
+            c.close()
+        app.recv(1)  # returns when the app exits, however that happens
+    finally:
+        for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+            signal.signal(sig, signal.SIG_IGN)
+        DROP_IN.unlink(missing_ok=True)
+        CONFIG.unlink(missing_ok=True)
+        restart()
+
+
+main()

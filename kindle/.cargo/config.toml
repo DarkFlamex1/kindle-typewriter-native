@@ -1,0 +1,4 @@
+# A static musl binary doesn't care which libc or float ABI the firmware uses.
+[target.armv7-unknown-linux-musleabihf]
+linker = "rust-lld"
+rustflags = ["-C", "target-feature=+crt-static"]
