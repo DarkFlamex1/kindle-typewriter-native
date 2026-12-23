@@ -6,7 +6,8 @@ use crate::editor::{Editor, MARGIN};
 use crate::font::{fit, width, Face};
 use crate::input::{Action, Gesture};
 use crate::picker::{self, Outcome, Picker};
-use crate::store::{name_char, Saver, Store};
+use crate::store::{name_char, Saver, Store, LOOSE};
+use std::collections::HashSet;
 use std::process::{Child, Command};
 use std::time::Duration;
 
@@ -17,6 +18,7 @@ const NOTE_H: i32 = 92;
 /// Height and baseline of the title of a note
 const TITLE: (i32, i32) = (124, 80);
 const LONGEST_TITLE: usize = 40;
+const LONGEST_PASSWORD: usize = 40;
 const CLOSE_W: i32 = 200;
 
 /// Saved at this pause in typing, and this often without one
@@ -52,7 +54,26 @@ struct Note {
     last_edit: i64,
 }
 
+struct Vault {
+    /// `None` for the notes outside any vault
+    name: Option<String>,
+    locked: bool,
+}
+
+/// What is being typed about a vault
+enum Question {
+    /// The password of this vault
+    Unlock(String),
+    Name,
+    /// A password for the new vault of this name
+    Password(String),
+    /// The same one again, to catch typing mistakes
+    Again(String, String),
+}
+
 enum View {
+    Vaults { vaults: Vec<Vault>, chosen: usize },
+    Ask { question: Question, typed: String },
     Notes { names: Vec<String>, chosen: usize },
     Note(Box<Note>),
 }
@@ -60,7 +81,13 @@ enum View {
 pub struct App {
     width: i32,
     height: i32,
+    /// The whole notes folder
+    root: Store,
+    /// The vault that is shown, or `root`
     store: Store,
+    vault: Option<String>,
+    /// Vaults whose password was given. Forgotten when the app ends.
+    unlocked: HashSet<String>,
     saver: Saver,
     view: View,
     message: Option<String>,
@@ -84,17 +111,31 @@ impl App {
         picker_command: Option<String>,
         today: fn() -> String,
     ) -> App {
-        let message = match store.recover() {
-            Ok(names) if names.is_empty() => None,
-            Ok(names) => Some(format!("Recovered {}", names.join(", "))),
+        let message = match store.recover_all() {
+            Ok(found) if found.is_empty() => None,
+            Ok(found) => {
+                // Names inside a locked vault are not for everyone to see.
+                let names: Vec<String> = found
+                    .into_iter()
+                    .map(|(vault, name)| match vault {
+                        Some(vault) if store.locked(&vault) => format!("a note in {vault}"),
+                        Some(vault) => format!("{vault}/{name}"),
+                        None => name,
+                    })
+                    .collect();
+                Some(format!("Recovered {}", names.join(", ")))
+            }
             Err(e) => Some(format!("Could not check for lost text: {e}")),
         };
         let mut app = App {
             width: size.0 as i32,
             height: size.1 as i32,
             saver: Saver::start(store.clone()),
+            root: store.clone(),
             store,
-            view: View::Notes { names: Vec::new(), chosen: 0 },
+            vault: None,
+            unlocked: HashSet::new(),
+            view: View::Vaults { vaults: Vec::new(), chosen: 0 },
             message: None,
             keyboards: Vec::new(),
             pair_command,
@@ -105,10 +146,125 @@ impl App {
             closed: false,
             today,
         };
-        app.show_notes(None);
+        app.show_vaults(None);
         app.message = message.or(app.message.take());
         app.pair();
         app
+    }
+
+    /// `last` is the vault to put the marker on.
+    fn show_vaults(&mut self, last: Option<Option<String>>) {
+        let names = self.root.vaults().unwrap_or_else(|e| {
+            self.message = Some(format!("Could not read the vaults: {e}"));
+            Vec::new()
+        });
+        let mut vaults = vec![Vault { name: None, locked: false }];
+        vaults.extend(names.into_iter().map(|name| {
+            let locked = self.root.locked(&name) && !self.unlocked.contains(&name);
+            Vault { name: Some(name), locked }
+        }));
+        let chosen = last.and_then(|l| vaults.iter().position(|v| v.name == l)).map_or(1, |i| i + 1);
+        self.view = View::Vaults { vaults, chosen };
+    }
+
+    fn ask(&mut self, question: Question) -> Change {
+        self.view = View::Ask { question, typed: String::new() };
+        Change::Flash
+    }
+
+    /// Shows the notes of a vault, or asks for its password first.
+    fn enter(&mut self, vault: Option<String>) -> Change {
+        self.message = None;
+        let store = match &vault {
+            None => Ok(self.root.clone()),
+            Some(name) if self.root.locked(name) && !self.unlocked.contains(name) => {
+                return self.ask(Question::Unlock(name.clone()));
+            }
+            Some(name) => self.root.vault(name),
+        };
+        match store {
+            Ok(store) => {
+                self.saver.switch(store.clone());
+                self.store = store;
+                self.vault = vault;
+                self.show_notes(None);
+            }
+            Err(e) => {
+                self.show_vaults(Some(vault));
+                self.message = Some(format!("Could not open the vault: {e}"));
+            }
+        }
+        Change::Flash
+    }
+
+    /// Enter was pressed on a question.
+    fn answer(&mut self) -> Change {
+        let View::Ask { question, typed } = &mut self.view else { return Change::None };
+        let typed = std::mem::take(typed);
+        match question {
+            Question::Unlock(name) => {
+                let name = name.clone();
+                if !self.root.unlocks(&name, &typed) {
+                    self.message = Some("Wrong password".to_string());
+                    return Change::Shown;
+                }
+                self.unlocked.insert(name.clone());
+                self.enter(Some(name))
+            }
+            Question::Name if typed.is_empty() => Change::None,
+            Question::Name => self.ask(Question::Password(typed)),
+            Question::Password(name) => {
+                let name = name.clone();
+                self.message = None;
+                if typed.is_empty() {
+                    self.create_vault(&name, "")
+                } else {
+                    self.ask(Question::Again(name, typed))
+                }
+            }
+            Question::Again(name, password) => {
+                let (name, password) = (name.clone(), password.clone());
+                if typed != password {
+                    self.message = Some("The passwords differ. Try again.".to_string());
+                    return self.ask(Question::Password(name));
+                }
+                self.create_vault(&name, &password)
+            }
+        }
+    }
+
+    fn create_vault(&mut self, name: &str, password: &str) -> Change {
+        match self.root.create_vault(name, password) {
+            Ok(name) => {
+                // Whoever just set the password need not type it again.
+                self.unlocked.insert(name.clone());
+                self.enter(Some(name))
+            }
+            Err(e) => {
+                self.show_vaults(None);
+                self.message = Some(format!("Could not make a vault: {e}"));
+                Change::Flash
+            }
+        }
+    }
+
+    fn ask_key(&mut self, action: Action) -> Change {
+        if action == Action::Char('\n') {
+            return self.answer();
+        }
+        let View::Ask { question, typed } = &mut self.view else { return Change::None };
+        match action {
+            Action::Char(c) if matches!(question, Question::Name) => match name_char(c) {
+                Some(c) if typed.chars().count() < LONGEST_TITLE => typed.push(c),
+                _ => return Change::None,
+            },
+            Action::Char(c) if !c.is_control() && typed.chars().count() < LONGEST_PASSWORD => typed.push(c),
+            Action::Backspace => drop(typed.pop()),
+            Action::DeleteWord => typed.clear(),
+            _ => return Change::None,
+        }
+        // The footer changes too when it had a message.
+        if self.message.take().is_some() { Change::Shown } else { Change::Typed }
     }
 
     fn show_notes(&mut self, last: Option<&str>) {
@@ -225,11 +381,25 @@ impl App {
         if !self.finish_note() {
             return Change::Shown;
         }
-        let name = match &self.view {
-            View::Note(note) => Some(note.name.clone()),
-            _ => None,
-        };
-        self.show_notes(name.as_deref());
+        match &self.view {
+            View::Vaults { .. } => return Change::None,
+            View::Note(note) => {
+                let name = note.name.clone();
+                self.show_notes(Some(&name));
+            }
+            View::Notes { .. } => {
+                self.message = None;
+                self.show_vaults(Some(self.vault.clone()));
+            }
+            View::Ask { question, .. } => {
+                let vault = match question {
+                    Question::Unlock(name) => Some(Some(name.clone())),
+                    _ => None,
+                };
+                self.message = None;
+                self.show_vaults(vault);
+            }
+        }
         Change::Flash
     }
 
@@ -326,14 +496,39 @@ impl App {
         ((self.height - TOP - FOOT) / NOTE_H) as usize
     }
 
+    /// Row 0 of a list makes something new.
     fn choose(&mut self, index: usize) -> Change {
-        if index == 0 {
-            return self.create();
+        match &self.view {
+            View::Vaults { .. } if index == 0 => {
+                self.message = None;
+                self.ask(Question::Name)
+            }
+            View::Vaults { vaults, .. } => match vaults.get(index - 1) {
+                Some(vault) => {
+                    let name = vault.name.clone();
+                    self.enter(name)
+                }
+                None => Change::None,
+            },
+            View::Notes { .. } if index == 0 => self.create(),
+            View::Notes { names, .. } => match names.get(index - 1).cloned() {
+                Some(name) => {
+                    self.open(name);
+                    Change::Flash
+                }
+                None => Change::None,
+            },
+            _ => Change::None,
         }
-        let View::Notes { names, .. } = &self.view else { return Change::None };
-        let Some(name) = names.get(index - 1).cloned() else { return Change::None };
-        self.open(name);
-        Change::Flash
+    }
+
+    /// The marker of the list that is shown, and the row it can go down to.
+    fn list(&mut self) -> Option<(&mut usize, usize)> {
+        match &mut self.view {
+            View::Vaults { vaults, chosen } => Some((chosen, vaults.len())),
+            View::Notes { names, chosen } => Some((chosen, names.len())),
+            _ => None,
+        }
     }
 
     pub fn key(&mut self, action: Action, now: i64) -> Change {
@@ -344,37 +539,40 @@ impl App {
                 let outcome = self.picker.as_mut().map_or(Outcome::Nothing, |p| p.key(action));
                 return self.picked(outcome);
             }
-            Action::Escape => {
-                return if let View::Notes { .. } = self.view { Change::None } else { self.back() };
-            }
+            Action::Escape => return self.back(),
             Action::New => {
-                if !self.finish_note() {
-                    return Change::Shown;
-                }
-                return self.create();
+                return match self.view {
+                    View::Vaults { .. } => self.choose(0),
+                    View::Ask { .. } => Change::None,
+                    _ => {
+                        if self.finish_note() { self.create() } else { Change::Shown }
+                    }
+                };
             }
             _ => {}
         }
         let per_page = self.notes_per_page();
-        match &mut self.view {
-            View::Notes { names, chosen } => {
-                let old = *chosen;
-                match action {
-                    Action::Up => *chosen = old.saturating_sub(1),
-                    Action::Down => *chosen = (old + 1).min(names.len()),
-                    Action::PageUp => *chosen = old.saturating_sub(per_page),
-                    Action::PageDown => *chosen = (old + per_page).min(names.len()),
-                    Action::Home(_) => *chosen = 0,
-                    Action::End(_) => *chosen = names.len(),
-                    Action::Char('\n') => return self.choose(old),
-                    _ => {}
-                }
-                match *chosen {
-                    new if new == old => Change::None,
-                    new if new / per_page != old / per_page => Change::Flash,
-                    _ => Change::Shown,
-                }
+        if let Some((chosen, last)) = self.list() {
+            let old = *chosen;
+            match action {
+                Action::Up => *chosen = old.saturating_sub(1),
+                Action::Down => *chosen = (old + 1).min(last),
+                Action::PageUp => *chosen = old.saturating_sub(per_page),
+                Action::PageDown => *chosen = (old + per_page).min(last),
+                Action::Home(_) => *chosen = 0,
+                Action::End(_) => *chosen = last,
+                Action::Char('\n') => return self.choose(old),
+                _ => {}
             }
+            return match *chosen {
+                new if new == old => Change::None,
+                new if new / per_page != old / per_page => Change::Flash,
+                _ => Change::Shown,
+            };
+        }
+        match &mut self.view {
+            View::Vaults { .. } | View::Notes { .. } => Change::None,
+            View::Ask { .. } => self.ask_key(action),
             View::Note(note) if note.title.is_some() => {
                 if matches!(action, Action::Char('\n') | Action::Down | Action::Tab) {
                     note.editor.doc.set_cursor((0, 0));
@@ -405,20 +603,17 @@ impl App {
             Gesture::SwipeUp | Gesture::SwipeDown => {
                 let forward = gesture == Gesture::SwipeUp;
                 let per_page = self.notes_per_page();
-                match &mut self.view {
-                    View::Notes { names, chosen } => {
-                        let page = *chosen / per_page;
-                        let to = if forward { page + 1 } else { page.wrapping_sub(1) };
-                        if to > names.len() / per_page {
-                            return Change::None;
-                        }
-                        *chosen = to * per_page;
-                        Change::Flash
+                if let Some((chosen, last)) = self.list() {
+                    let page = *chosen / per_page;
+                    let to = if forward { page + 1 } else { page.wrapping_sub(1) };
+                    if to > last / per_page {
+                        return Change::None;
                     }
-                    View::Note(note) => {
-                        if note.editor.scroll(forward) { Change::Flash } else { Change::None }
-                    }
+                    *chosen = to * per_page;
+                    return Change::Flash;
                 }
+                let View::Note(note) = &mut self.view else { return Change::None };
+                if note.editor.scroll(forward) { Change::Flash } else { Change::None }
             }
         }
     }
@@ -436,8 +631,6 @@ impl App {
                 self.close()
             } else if x >= self.width / 3 {
                 Change::Flash
-            } else if let View::Notes { .. } = self.view {
-                Change::None
             } else {
                 self.back()
             };
@@ -445,8 +638,9 @@ impl App {
         let in_footer = y >= self.height - FOOT;
         let per_page = self.notes_per_page();
         match &mut self.view {
-            View::Notes { .. } if in_footer => self.open_picker(),
-            View::Notes { chosen, .. } => {
+            View::Vaults { .. } | View::Ask { .. } | View::Notes { .. } if in_footer => self.open_picker(),
+            View::Ask { .. } => Change::None,
+            View::Vaults { chosen, .. } | View::Notes { chosen, .. } => {
                 let row = (y - TOP) / NOTE_H;
                 if row as usize >= per_page {
                     return Change::None;
@@ -526,6 +720,10 @@ impl App {
                 }
                 Some(_) => None,
             },
+            View::Ask { question, typed } => {
+                let shown = shown_answer(question, typed, self.width - 2 * MARGIN);
+                Some((MARGIN + width(Face::Body, &shown), TOP + NOTE_H + 58 + 12))
+            }
             _ => None,
         }
     }
@@ -546,23 +744,43 @@ impl App {
                 rows.extend(note.editor.rows());
             }
             View::Notes { names, chosen } => {
-                let per_page = self.notes_per_page();
-                let first = chosen / per_page * per_page;
-                let mut y = TOP;
-                for index in first..(first + per_page).min(names.len() + 1) {
-                    let mut row = Row::new(y, NOTE_H, 58);
+                self.list_rows(&mut rows, *chosen, names.len(), |row, index| {
                     if index == 0 {
                         row.text(MARGIN, Face::Bold, "+ New note");
                     } else {
                         row.text(MARGIN, Face::Body, &fit(&names[index - 1], Face::Body, self.width - 2 * MARGIN));
                     }
-                    if index == *chosen && self.has_keyboard() {
-                        row.bar(MARGIN - 32, 8, 44, 38);
+                });
+            }
+            View::Vaults { vaults, chosen } => {
+                self.list_rows(&mut rows, *chosen, vaults.len(), |row, index| {
+                    if index == 0 {
+                        row.text(MARGIN, Face::H1, "+");
+                        return;
                     }
-                    rows.push(row);
-                    y += NOTE_H;
-                }
-                rows.push(Row::new(y, end - y, 0));
+                    let vault = &vaults[index - 1];
+                    let name = vault.name.as_deref().unwrap_or(LOOSE);
+                    let locked = if vault.locked { "Locked" } else { "" };
+                    let space = self.width - 2 * MARGIN - width(Face::Ui, "Locked") - 40;
+                    row.text(MARGIN, Face::Body, &fit(name, Face::Body, space));
+                    row.text(self.width - MARGIN - width(Face::Ui, locked), Face::Ui, locked);
+                });
+            }
+            View::Ask { question, typed } => {
+                let most = self.width - 2 * MARGIN;
+                let prompt = match question {
+                    Question::Unlock(name) => format!("Password for {name}"),
+                    Question::Name => "Name the new vault".to_string(),
+                    Question::Password(name) => format!("Password for {name}, or Enter for none"),
+                    Question::Again(..) => "Type the password again".to_string(),
+                };
+                let mut row = Row::new(TOP, NOTE_H, 58);
+                row.text(MARGIN, Face::Bold, &fit(&prompt, Face::Bold, most));
+                rows.push(row);
+                let mut row = Row::new(TOP + NOTE_H, NOTE_H, 58);
+                row.text(MARGIN, Face::Body, &shown_answer(question, typed, most));
+                rows.push(row);
+                rows.push(Row::new(TOP + 2 * NOTE_H, end - TOP - 2 * NOTE_H, 0));
             }
         }
         rows.push(self.footer());
@@ -578,14 +796,34 @@ impl App {
         rows
     }
 
+    /// A page of a list with `last + 1` rows, then the space below it.
+    fn list_rows(&self, rows: &mut Vec<Row>, chosen: usize, last: usize, fill: impl Fn(&mut Row, usize)) {
+        let per_page = self.notes_per_page();
+        let first = chosen / per_page * per_page;
+        let mut y = TOP;
+        for index in first..(first + per_page).min(last + 1) {
+            let mut row = Row::new(y, NOTE_H, 58);
+            fill(&mut row, index);
+            if index == chosen && self.has_keyboard() {
+                row.bar(MARGIN - 32, 8, 44, 38);
+            }
+            rows.push(row);
+            y += NOTE_H;
+        }
+        rows.push(Row::new(y, self.height - FOOT - y, 0));
+    }
+
     fn bar(&self) -> Row {
         let mut row = Row::new(0, TOP, 62);
+        let shown = self.vault.as_deref().unwrap_or(LOOSE);
         let title = match &self.view {
             View::Note(note) if !note.bar => return row,
-            View::Notes { .. } => "Notes",
-            _ => "‹ Notes",
+            View::Vaults { .. } => "Vaults".to_string(),
+            View::Note(_) => format!("‹ {shown}"),
+            View::Notes { .. } | View::Ask { .. } => "‹ Vaults".to_string(),
         };
-        row.text(MARGIN, Face::Bold, title);
+        // It must not run into "Refresh".
+        row.text(MARGIN, Face::Bold, &fit(&title, Face::Bold, self.width / 3));
         row.text((self.width - width(Face::Ui, "Refresh")) / 2, Face::Ui, "Refresh");
         // The middle of the bar, without the line below it
         let up = row.base - (TOP - 2) / 2;
@@ -607,10 +845,23 @@ impl App {
                 };
                 (left, format!("{}.md", note.name))
             }
-            View::Notes { names, chosen } => {
+            view => {
                 let per_page = self.notes_per_page();
-                let pages = names.len() / per_page + 1;
-                let right = if pages > 1 { format!("{} / {pages}", chosen / per_page + 1) } else { String::new() };
+                let right = match view {
+                    View::Vaults { vaults, chosen } => Some((vaults.len(), *chosen)),
+                    View::Notes { names, chosen } => Some((names.len(), *chosen)),
+                    _ => None,
+                }
+                .filter(|(last, _)| last / per_page > 0)
+                .map_or_else(String::new, |(last, chosen)| {
+                    format!("{} / {}", chosen / per_page + 1, last / per_page + 1)
+                });
+                // Which vault these notes are in
+                let right = match (view, &self.vault) {
+                    (View::Notes { .. }, Some(vault)) if right.is_empty() => vault.clone(),
+                    (View::Notes { .. }, Some(vault)) => format!("{vault} · {right}"),
+                    _ => right,
+                };
                 let left = if let Some(message) = &self.message {
                     message.clone()
                 } else if self.has_keyboard() {
@@ -716,6 +967,15 @@ impl Note {
             Change::None
         }
     }
+}
+
+/// A password shows as stars.
+fn shown_answer(question: &Question, typed: &str, most: i32) -> String {
+    let shown = match question {
+        Question::Name => typed.to_string(),
+        _ => "*".repeat(typed.chars().count()),
+    };
+    fit(&shown, Face::Body, most)
 }
 
 /// Long titles are smaller, so that they stay on one line.

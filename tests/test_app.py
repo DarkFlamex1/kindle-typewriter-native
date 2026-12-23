@@ -18,6 +18,8 @@ LETTERS = {c: 16 + i for i, c in enumerate("qwertyuiop")} | {c: 30 + i for i, c 
 LETTERS |= {c: 44 + i for i, c in enumerate("zxcvbnm")} | {" ": 57, "\n": KEY_ENTER, "/": 53, ".": 52, "-": 12, "[": 26, "]": 27}
 CLOSE, REFRESH, BACK, TOP, MIDDLE = (1150, 50), (618, 50), (150, 50), (600, 30), (600, 900)
 NEW_NOTE, FIRST_NOTE, TITLE = (300, 140), (300, 232), (300, 160)
+# On the vault page: "+", then the notes outside any vault, then the vaults
+NEW_VAULT, LOOSE, FIRST_VAULT = (300, 140), (300, 232), (300, 324)
 
 
 class Pipe:
@@ -39,6 +41,8 @@ class Pipe:
 
 class Case(unittest.TestCase):
     options = []
+    # Start in the list of notes, not on the vault page
+    in_notes = True
 
     def setUp(self):
         self.dir = pathlib.Path(tempfile.mkdtemp())
@@ -56,6 +60,8 @@ class Case(unittest.TestCase):
         self.addCleanup(self.app.wait)
         self.addCleanup(self.app.kill)
         self.wait_log("ready", count)
+        if self.in_notes:
+            self.tap(LOOSE)
 
     def add(self, name):
         pipe = Pipe(self.dir / "input" / name)
@@ -301,6 +307,91 @@ class AppTest(Case):
         self.new_note(keyboard, "kept")
         self.type(keyboard, KEY_ESC)
         self.assertEqual(self.names(), ["kept.md"])
+
+
+class VaultTest(Case):
+    in_notes = False
+
+    def new_vault(self, keyboard, name, password=""):
+        self.tap(NEW_VAULT)
+        self.write(keyboard, name + "\n")
+        self.write(keyboard, password + "\n")
+        if password:
+            self.write(keyboard, password + "\n")
+
+    def files(self):
+        root = self.dir / "writing"
+        return sorted(str(p.relative_to(root)) for p in root.rglob("*"))
+
+    def restart(self):
+        self.chord(self.keyboard, KEY_CTRL, KEY_Q)
+        self.assert_closed_but_for_folders()
+        self.keyboard.close()
+        self.start(self.output().count("ready") + 1)
+        self.keyboard = self.connect(self.output().count("keyboard connected") + 1)
+
+    def assert_closed_but_for_folders(self):
+        self.assertEqual(self.app.wait(5), 0, self.output())
+        self.assertEqual([p for p in (self.dir / "buffers").rglob("*") if p.is_file()], [])
+
+    def test_a_password_is_asked_once_until_the_app_closes(self):
+        self.keyboard = self.connect()
+        self.new_vault(self.keyboard, "komputer", "sesame")
+        self.new_note(self.keyboard, "day")
+        self.write(self.keyboard, "mine")
+        self.wait_note("komputer/day", "mine")
+        self.assertEqual(self.files(), ["komputer", "komputer/.password", "komputer/day.md"])
+        self.assertNotIn("sesame", (self.dir / "writing/komputer/.password").read_text())
+        # Still unlocked after going back to the vaults
+        self.type(self.keyboard, KEY_ESC, KEY_ESC)
+        self.tap(FIRST_VAULT)
+        self.tap(FIRST_NOTE)
+        self.write(self.keyboard, " too")
+        self.wait_note("komputer/day", "mine too")
+
+        self.restart()
+        self.tap(FIRST_VAULT)
+        self.write(self.keyboard, "wrong\n")
+        self.tap(FIRST_NOTE)  # nothing to open there
+        self.write(self.keyboard, "x")
+        self.type(self.keyboard, KEY_ESC)
+        self.assertEqual((self.dir / "writing/komputer/day.md").read_text(), "mine too")
+        self.tap(FIRST_VAULT)
+        self.write(self.keyboard, "sesame\n")
+        self.tap(FIRST_NOTE)
+        self.write(self.keyboard, "s")
+        self.wait_note("komputer/day", "mine toos")
+
+    def test_a_vault_without_a_password_opens_at_once(self):
+        self.keyboard = self.connect()
+        self.new_vault(self.keyboard, "shared")
+        self.restart()
+        self.tap(FIRST_VAULT)
+        self.new_note(self.keyboard, "day")
+        self.write(self.keyboard, "a")
+        self.wait_note("shared/day", "a")
+        self.assertEqual(self.files(), ["shared", "shared/day.md"])
+
+    def test_the_passwords_must_match(self):
+        keyboard = self.connect()
+        self.tap(NEW_VAULT)
+        self.write(keyboard, "a\none\ntwo\n")
+        self.assertEqual(self.files(), [])
+        self.write(keyboard, "one\none\n")
+        self.assertEqual(self.files(), ["a", "a/.password"])
+
+    def test_a_killed_app_gives_text_back_to_its_vault(self):
+        self.keyboard = self.connect()
+        self.new_vault(self.keyboard, "komputer", "sesame")
+        self.new_note(self.keyboard, "day")
+        self.write(self.keyboard, "hello")
+        self.wait_note("komputer/day", "hello")
+        self.app.kill()
+        self.app.wait()
+        self.note("komputer/day").write_text("")
+        self.start(2)
+        self.assertEqual(self.note("komputer/day").read_text(), "hello")
+        self.assertEqual(self.files(), ["komputer", "komputer/.password", "komputer/day.md"])
 
 
 class PairTest(Case):

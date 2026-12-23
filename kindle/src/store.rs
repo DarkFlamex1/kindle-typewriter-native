@@ -1,5 +1,8 @@
 //! Notes as plain .md files, and the thread that saves them.
 //!
+//! A vault is a folder of notes inside the notes folder. It may have a password,
+//! which only the app asks for: the files stay plain text.
+//!
 //! Every save writes the text twice. First to a buffer outside the notes
 //! folder, then to the note itself, each as a new file that takes the old one's
 //! place once it is safely on the disk. If the Kindle dies at any point, one of
@@ -25,7 +28,17 @@ fn hash(bytes: &[u8]) -> u64 {
     bytes.iter().fold(0xcbf2_9ce4_8422_2325, |h, &b| (h ^ b as u64).wrapping_mul(0x0100_0000_01b3))
 }
 
-#[derive(Clone)]
+/// Keeps a vault's password, salted and hashed. Deleting it removes the password.
+const PASSWORD: &str = ".password";
+
+/// What the notes outside any vault are called, so no vault can be.
+pub const LOOSE: &str = "Notes";
+
+fn password_hash(salt: u64, password: &str) -> u64 {
+    hash(&[&salt.to_le_bytes(), password.as_bytes()].concat())
+}
+
+#[derive(Clone, Default)]
 pub struct Store {
     notes: PathBuf,
     buffers: PathBuf,
@@ -52,6 +65,86 @@ impl Store {
         fs::create_dir_all(&store.notes)?;
         fs::create_dir_all(&store.buffers)?;
         Ok(store)
+    }
+
+    /// The names of the vaults, in alphabetical order.
+    pub fn vaults(&self) -> io::Result<Vec<String>> {
+        let mut found: Vec<String> = fs::read_dir(&self.notes)?
+            .flatten()
+            .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|name| !name.starts_with('.'))
+            .collect();
+        found.sort_by_key(|name| name.to_lowercase());
+        Ok(found)
+    }
+
+    /// The notes in a vault. Its buffers are apart from all others, so that
+    /// lost text can't come back anywhere else.
+    pub fn vault(&self, name: &str) -> io::Result<Store> {
+        let store = Store { notes: self.notes.join(name), buffers: self.buffers.join(name) };
+        fs::create_dir_all(&store.buffers)?;
+        Ok(store)
+    }
+
+    /// Returns the name, which gets a number if it is taken. An empty
+    /// password means none.
+    pub fn create_vault(&self, wanted: &str, password: &str) -> io::Result<String> {
+        let clean: String = wanted.chars().filter_map(name_char).collect();
+        let clean = if clean.is_empty() { "vault" } else { &clean };
+        let name = (1..)
+            .map(|n| if n == 1 { clean.to_string() } else { format!("{clean}-{n}") })
+            .find(|name| !name.eq_ignore_ascii_case(LOOSE) && !self.notes.join(name).exists())
+            .unwrap();
+        let folder = self.notes.join(&name);
+        fs::create_dir(&folder)?;
+        if !password.is_empty() {
+            let salt = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |t| t.as_nanos() as u64);
+            let line = format!("{salt:016x} {:016x}\n", password_hash(salt, password));
+            let written = File::create(folder.join(PASSWORD)).and_then(|mut f| {
+                f.write_all(line.as_bytes())?;
+                f.sync_all()
+            });
+            if let Err(e) = written {
+                // Better no vault than one that is open to everyone.
+                let _ = fs::remove_dir_all(&folder);
+                return Err(e);
+            }
+            sync_dir(&folder);
+        }
+        sync_dir(&self.notes);
+        Ok(name)
+    }
+
+    pub fn locked(&self, vault: &str) -> bool {
+        self.notes.join(vault).join(PASSWORD).try_exists().unwrap_or(true)
+    }
+
+    pub fn unlocks(&self, vault: &str, password: &str) -> bool {
+        let Ok(line) = fs::read_to_string(self.notes.join(vault).join(PASSWORD)) else { return false };
+        let mut parts = line.split_whitespace().map(|p| u64::from_str_radix(p, 16).ok());
+        match (parts.next().flatten(), parts.next().flatten()) {
+            (Some(salt), Some(sum)) => password_hash(salt, password) == sum,
+            _ => false,
+        }
+    }
+
+    /// `recover`, here and in every vault. Returns the vault and name of each.
+    pub fn recover_all(&self) -> io::Result<Vec<(Option<String>, String)>> {
+        let mut recovered: Vec<_> = self.recover()?.into_iter().map(|name| (None, name)).collect();
+        for entry in fs::read_dir(&self.buffers)?.flatten() {
+            let vault = entry.file_name().to_string_lossy().into_owned();
+            // Without its folder, the vault was removed or renamed on a laptop.
+            // Its text stays in the buffer, out of sight.
+            if entry.file_type()?.is_dir() && self.notes.join(&vault).is_dir() {
+                for name in self.vault(&vault)?.recover()? {
+                    recovered.push((Some(vault.clone()), name));
+                }
+            }
+        }
+        Ok(recovered)
     }
 
     fn note(&self, name: &str) -> PathBuf {
@@ -159,6 +252,9 @@ impl Store {
         for entry in fs::read_dir(&self.buffers)?.flatten() {
             let file = entry.file_name().to_string_lossy().into_owned();
             let Some(name) = file.strip_suffix(".md") else { continue };
+            if entry.file_type()?.is_dir() {
+                continue;
+            }
             let bytes = fs::read(entry.path())?;
             let Some((base, text)) = parse_buffer(&bytes) else {
                 // Cut off while it was written, so the note wasn't touched yet.
@@ -198,6 +294,8 @@ fn parse_buffer(bytes: &[u8]) -> Option<(u64, &[u8])> {
 
 #[derive(Default)]
 struct Work {
+    /// Where the open note is
+    store: Store,
     waiting: Option<(String, String)>,
     busy: bool,
     error: Option<String>,
@@ -207,14 +305,14 @@ struct Work {
 
 /// Saves in its own thread, because waiting for the disk would hold up typing.
 pub struct Saver {
-    store: Store,
     work: Arc<(Mutex<Work>, Condvar)>,
 }
 
 impl Saver {
     pub fn start(store: Store) -> Saver {
         let work: Arc<(Mutex<Work>, Condvar)> = Default::default();
-        let (shared, disk) = (work.clone(), store.clone());
+        work.0.lock().unwrap().store = store;
+        let shared = work.clone();
         std::thread::spawn(move || {
             let (lock, bell) = &*shared;
             let mut work = lock.lock().unwrap();
@@ -225,6 +323,7 @@ impl Saver {
                 };
                 let base = work.open.as_ref().filter(|o| o.0 == name).map_or(0, |o| o.1);
                 work.busy = true;
+                let disk = work.store.clone();
                 drop(work);
                 let result = disk.save(&name, &text, base);
                 work = lock.lock().unwrap();
@@ -242,7 +341,12 @@ impl Saver {
                 bell.notify_all();
             }
         });
-        Saver { store, work }
+        Saver { work }
+    }
+
+    /// Save somewhere else from now on. Call after `finish`.
+    pub fn switch(&self, store: Store) {
+        self.work.0.lock().unwrap().store = store;
     }
 
     /// Call with the text as it was read, before the first `save`.
@@ -278,7 +382,7 @@ impl Saver {
 
     /// Call after `finish`, when the note itself is known to be whole.
     pub fn closed(&self, name: &str) {
-        self.store.drop_buffer(name);
+        self.work.0.lock().unwrap().store.drop_buffer(name);
     }
 }
 
@@ -347,6 +451,37 @@ mod tests {
         assert_eq!((t.1.load("day-2").unwrap(), t.1.load("Day").unwrap()), ("a".into(), "b".into()));
         t.1.remove_empty("Day");
         assert_eq!(t.names(), ["Day", "day-2"]);
+    }
+
+    #[test]
+    fn vaults_are_folders_with_an_optional_password() {
+        let t = Temp::new();
+        assert_eq!(t.1.create_vault("komputer", "se cret").unwrap(), "komputer");
+        assert_eq!(t.1.create_vault("open", "").unwrap(), "open");
+        assert_eq!(t.1.create_vault("open", "").unwrap(), "open-2");
+        assert_eq!(t.1.create_vault("notes", "").unwrap(), "notes-2");
+        assert_eq!(t.1.vaults().unwrap(), ["komputer", "notes-2", "open", "open-2"]);
+        assert!(t.1.locked("komputer") && !t.1.locked("open"));
+        assert!(t.1.unlocks("komputer", "se cret"));
+        assert!(!t.1.unlocks("komputer", "secret") && !t.1.unlocks("komputer", ""));
+        let file = fs::read_to_string(t.1.notes.join("komputer/.password")).unwrap();
+        assert!(!file.contains("se cret"));
+        t.1.vault("komputer").unwrap().create("day").unwrap();
+        assert_eq!(t.1.vault("komputer").unwrap().list().unwrap(), ["day"]);
+        assert!(t.names().is_empty());
+    }
+
+    #[test]
+    fn lost_text_comes_back_in_its_own_vault() {
+        let t = Temp::new();
+        t.1.create_vault("a", "pw").unwrap();
+        let vault = t.1.vault("a").unwrap();
+        fs::write(vault.buffer("n"), format!("typewriter {:016x} {:016x}\nsecret", hash(b""), hash(b"secret"))).unwrap();
+        fs::create_dir_all(t.1.buffers.join("gone")).unwrap();
+        assert_eq!(t.1.recover_all().unwrap(), [(Some("a".to_string()), "n".to_string())]);
+        assert_eq!(vault.load("n").unwrap(), "secret");
+        assert!(t.names().is_empty());
+        assert_eq!(t.1.vaults().unwrap(), ["a"]);
     }
 
     #[test]

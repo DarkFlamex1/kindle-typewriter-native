@@ -1,6 +1,6 @@
 # Kindle typewriter
 
-Type on a jailbroken Kindle with a Bluetooth keyboard, as fast as the screen allows. Notes are plain Markdown files, shown formatted while you write. There is also a Linux app that turns a laptop into that keyboard.
+Type on a jailbroken Kindle with a Bluetooth keyboard, as fast as the screen allows. Notes are plain Markdown files, shown formatted while you write, and can be sorted into vaults with their own passwords. There is also a Linux app that turns a laptop into that keyboard.
 
 Written for the Paperwhite 5 on firmware 5.19.2. It works there. If the keyboard doesn't connect, turn on Bluetooth in the Kindle's settings: whether `pair.sh` can do that by itself is not confirmed yet.
 
@@ -11,6 +11,14 @@ Written for the Paperwhite 5 on firmware 5.19.2. It works there. If the keyboard
 3. Open **Typewriter** on the Kindle. The first time, accept the pairing on the laptop.
 
 `./install` needs `rustup`, `clang` and `lld`.
+
+## Vaults
+
+The typewriter starts on a list of vaults. A vault is a folder of notes, so that people who share a Kindle can keep theirs apart. **Notes** holds the notes that are in no vault. Tap **+** to make a vault: type its name, then a password, or just Enter for none.
+
+A vault marked "Locked" asks for its password. After that it stays open until the typewriter closes, with ×, Ctrl+Q or the power button. The next time it asks again, so close it before you hand over the Kindle.
+
+A password only hides a vault inside the typewriter. The notes are not encrypted, and anyone who plugs the Kindle into a computer can read all of them. Don't use a password that matters elsewhere. If you forget one, delete `.password` in the vault's folder on a computer, and the vault opens without it.
 
 ## Other keyboards
 
@@ -30,8 +38,8 @@ This is new: codes and Bluetooth Low Energy keyboards have only been tested with
 
 | Keys | |
 |---|---|
-| Esc | Back to the notes |
-| Ctrl+N | New note |
+| Esc | Back: from a note to the notes, from there to the vaults |
+| Ctrl+N | New note, or a new vault from the list of vaults |
 | Ctrl+Enter | Check off the task under the cursor |
 | Tab, Shift+Tab | Move a list item in or out |
 | Ctrl+Backspace, Ctrl+W | Delete a word |
@@ -44,11 +52,11 @@ Shown formatted: `#` headings, `-` lists, `- [ ]` tasks, `1.` lists, `>` quotes,
 
 ## Your files
 
-Notes are in `writing/` on the Kindle's USB drive, one `.md` file each. Close the typewriter before you plug in the cable. Only files directly in that folder are listed.
+Notes are in `writing/` on the Kindle's USB drive, one `.md` file each, and each vault is a folder in there. Close the typewriter before you plug in the cable. Folders inside a vault are not listed.
 
 The title at the top of a note is its file name, and isn't part of the text. A new note opens with the title ready to type, and Enter goes on to the text. Without a title it is called after the date. Names have letters, numbers, `-` and `_`. A space becomes `-`, and other characters are ignored. A name that is taken gets a number. The file is renamed when you leave the title. A new note left without a title or text is removed.
 
-A note is saved a second after you stop typing, and every five seconds while you type. Each save first goes to a buffer in `typewriter/buffers/`, then to the note. Both are written in full as a new file before they replace the old one. After a crash or an empty battery, the next start puts back what the note is missing. If the note was also changed elsewhere, both versions are kept, one as `name-recovered.md`.
+A note is saved a second after you stop typing, and every five seconds while you type. Each save first goes to a buffer in `typewriter/buffers/`, in a folder of its own for each vault, then to the note. Both are written in full as a new file before they replace the old one. After a crash or an empty battery, the next start puts back what the note is missing. If the note was also changed elsewhere, both versions are kept, one as `name-recovered.md`.
 
 ## How it works
 
