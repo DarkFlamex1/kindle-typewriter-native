@@ -1,8 +1,7 @@
 //! A typewriter for MediaTek Kindles (Paperwhite 5 and later).
 //!
 //!   typewriter [--waveform a2|du] [--notes DIR] [--buffers DIR]
-//!              [--pair-command COMMAND] [--paired-file PATH]
-//!   typewriter --bench            measure the panel, no keyboard needed
+//!              [--pair-command COMMAND] [--paired-file PATH] [--picker-command COMMAND]
 //!   typewriter --simulate OUT.pgm < text
 
 mod app;
@@ -12,13 +11,13 @@ mod editor;
 mod font;
 mod input;
 mod markdown;
+mod picker;
 mod screen;
 mod store;
 
 use app::{App, Change};
-use canvas::{Canvas, Row};
+use canvas::Canvas;
 use editor::Editor;
-use font::Face;
 use input::{now_micros, Device, Finger, Keymap, Kind};
 use screen::{Screen, A2, DU};
 use std::collections::HashSet;
@@ -66,10 +65,6 @@ fn today() -> String {
 
 /// Time from a key event to the update call, and to the finished pixels.
 type Samples = Arc<Mutex<Vec<(i64, i64)>>>;
-
-fn summary(name: &str, v: Vec<i64>) {
-    println!("{}", describe(name, v));
-}
 
 fn describe(name: &str, mut v: Vec<i64>) -> String {
     if v.is_empty() {
@@ -148,9 +143,9 @@ fn run(mut canvas: Canvas, mut app: App, paired_file: Option<String>, test_input
     while !STOP.load(Ordering::Relaxed) && !app.closed {
         alive();
         let now = now_micros();
-        let has_keyboard = devices.iter().any(|d| d.kind == Kind::Keyboard);
-        let mut change = app.set_keyboard(has_keyboard);
+        let mut change = app.set_keyboards(devices.iter().filter(|d| d.kind == Kind::Keyboard).map(|d| &*d.name));
         if change != Change::None {
+            let has_keyboard = app.has_keyboard();
             last_input = now;
             println!("keyboard {}", if has_keyboard { "connected" } else { "disconnected" });
             if let (true, Some(path)) = (has_keyboard, &paired_file) {
@@ -162,10 +157,13 @@ fn run(mut canvas: Canvas, mut app: App, paired_file: Option<String>, test_input
             break;
         }
         let paused = now - last_typed >= PAUSE_MICROS;
-        let ticked = app.tick(now, paused);
+        let ticked = app.tick(now);
         change = if ticked > change { ticked } else { change };
         if change != Change::None {
             canvas.show(app.rows(), DU)?;
+            if app.caret().is_none() {
+                canvas.set_caret(None)?;
+            }
         }
         if paused && !canvas.has_caret() {
             canvas.set_caret(app.caret())?;
@@ -180,6 +178,8 @@ fn run(mut canvas: Canvas, mut app: App, paired_file: Option<String>, test_input
         };
         let mut fds: Vec<libc::pollfd> =
             devices.iter().map(|d| libc::pollfd { fd: d.fd, events: libc::POLLIN, revents: 0 }).collect();
+        // After the devices, so that those still match by position
+        fds.extend(app.picker_fd().map(|fd| libc::pollfd { fd, events: libc::POLLIN, revents: 0 }));
         let ready = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as _, timeout) };
         if ready == 0 {
             let samples = samples.lock().unwrap();
@@ -189,7 +189,9 @@ fn run(mut canvas: Canvas, mut app: App, paired_file: Option<String>, test_input
             }
         }
         // A keyboard that dropped out comes back under a new or reused name.
-        if ready <= 0 || now_micros() - scanned > 5_000_000 {
+        // The list of keyboards closes when one connects, so look more often then.
+        let every = if app.picker_fd().is_some() { 1_000_000 } else { 5_000_000 };
+        if ready <= 0 || now_micros() - scanned > every {
             scanned = now_micros();
             scan(test_input, &mut devices);
         }
@@ -200,6 +202,9 @@ fn run(mut canvas: Canvas, mut app: App, paired_file: Option<String>, test_input
         let mut first: Option<i64> = None;
         let mut change = Change::None;
         let mut gone = HashSet::new();
+        if fds.len() > devices.len() && fds[devices.len()].revents != 0 {
+            change = app.read_picker();
+        }
         for (d, _) in devices.iter().zip(&fds).filter(|(_, f)| f.revents != 0) {
             let Some(events) = d.read() else {
                 gone.insert(d.path.clone());
@@ -253,6 +258,7 @@ fn run(mut canvas: Canvas, mut app: App, paired_file: Option<String>, test_input
         }
     }
 
+    app.close_picker();
     if !app.finish_note() {
         println!("closed without saving everything");
     }
@@ -261,78 +267,12 @@ fn run(mut canvas: Canvas, mut app: App, paired_file: Option<String>, test_input
     canvas.screen.clear()
 }
 
-fn bench(mut canvas: Canvas) -> io::Result<()> {
-    let text = "the quick brown fox jumps over the lazy dog. ";
-    let (width, height) = (canvas.screen.width as i32, canvas.screen.height as i32);
-    let waiter = canvas.screen.waiter();
-    let page = |lines: &[&str]| {
-        let mut rows: Vec<Row> = Vec::new();
-        for (i, line) in lines.iter().enumerate() {
-            let mut row = Row::new(100 + i as i32 * 62, 62, 44);
-            row.text(84, Face::Body, line);
-            rows.push(row);
-        }
-        let end = 100 + lines.len() as i32 * 62;
-        rows.insert(0, Row::new(0, 100, 0));
-        rows.push(Row::new(end, height - end, 0));
-        rows
-    };
-    canvas.flash(page(&["Measuring the screen.", "It goes back to the home screen by itself."]))?;
-    std::thread::sleep(Duration::from_secs(2));
-    let mut failed = 0;
-    for (name, waveform) in [("A2", A2), ("DU", DU)] {
-        println!("measuring {name}, {width} pixels wide");
-        canvas.flash(page(&["", "", ""]))?;
-        std::thread::sleep(Duration::from_secs(1));
-
-        let (mut call, mut done) = (Vec::new(), Vec::new());
-        for i in 1..=text.len() {
-            let start = now_micros();
-            let markers = canvas.show(page(&[&text[..i], "", ""]), waveform)?;
-            call.push(now_micros() - start);
-            if let Some(&m) = markers.last() {
-                match waiter.wait(m) {
-                    Ok(()) => done.push(now_micros() - start),
-                    Err(e) => {
-                        failed += 1;
-                        println!("waiting for update {m:#x} failed: {e}");
-                        if failed > 3 {
-                            return Err(e);
-                        }
-                    }
-                }
-            }
-            alive();
-        }
-        summary(&format!("{name} one at a time, update call"), call);
-        summary(&format!("{name} one at a time, finished"), done);
-
-        // Typing at 20 keys a second: does each letter still take as long
-        // when earlier ones are still being drawn?
-        let (tx, rx) = mpsc::channel::<(u32, i64)>();
-        let reader = std::thread::spawn(move || {
-            rx.iter().filter_map(|(m, t)| waiter.wait(m).ok().map(|_| now_micros() - t)).collect::<Vec<_>>()
-        });
-        for i in 1..=text.len() {
-            let start = now_micros();
-            if let Some(&m) = canvas.show(page(&[text, "", &text[..i]]), waveform)?.last() {
-                let _ = tx.send((m, start));
-            }
-            alive();
-            std::thread::sleep(Duration::from_millis(50));
-        }
-        drop(tx);
-        summary(&format!("{name} at 20 keys/s, finished"), reader.join().unwrap());
-        std::thread::sleep(Duration::from_secs(2));
-    }
-    canvas.screen.clear()
-}
-
 fn main() -> io::Result<()> {
     let mut args = std::env::args().skip(1);
     let mut waveform = A2;
     let (mut notes, mut buffers) = ("writing".to_string(), "buffers".to_string());
-    let (mut paired_file, mut pair_command, mut simulate, mut benchmark) = (None, None, None, false);
+    let (mut paired_file, mut pair_command, mut picker_command) = (None, None, None);
+    let mut simulate = None;
     let (mut test_input, mut fake_screen) = (None, None);
     while let Some(arg) = args.next() {
         let mut value = || args.next().ok_or(io::Error::new(io::ErrorKind::InvalidInput, format!("{arg} needs a value")));
@@ -341,12 +281,12 @@ fn main() -> io::Result<()> {
             "--notes" => notes = value()?,
             "--buffers" => buffers = value()?,
             "--pair-command" => pair_command = Some(value()?),
+            "--picker-command" => picker_command = Some(value()?),
             "--paired-file" => paired_file = Some(value()?),
             "--simulate" => simulate = Some(value()?),
             // For tests: read events from pipes in this folder, and draw to a file.
             "--test-input" => test_input = Some(value()?),
             "--fake-screen" => fake_screen = Some(value()?),
-            "--bench" => benchmark = true,
             _ => return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("unknown option {arg}"))),
         }
     }
@@ -372,9 +312,6 @@ fn main() -> io::Result<()> {
     };
     let size = (screen.width, screen.height);
     let canvas = Canvas::new(screen, waveform);
-    if benchmark {
-        return bench(canvas);
-    }
     let store = store::Store::open(&notes, &buffers)?;
-    run(canvas, App::new(size, store, pair_command, today), paired_file, test_input.as_deref())
+    run(canvas, App::new(size, store, pair_command, picker_command, today), paired_file, test_input.as_deref())
 }

@@ -3,7 +3,8 @@
 #   ./install [KINDLE] [KEYBOARD]
 # KINDLE is where it is mounted. Left out or empty, the Kindle is found by its
 # label, and mounted for as long as this takes if it isn't already.
-# KEYBOARD is the Bluetooth address to pair with, this laptop's if left out.
+# KEYBOARD is the Bluetooth address to pair with. Left out, the Kindle keeps the
+# one it has, or gets this laptop's the first time.
 set -e
 cd "$(dirname "$0")"
 TARGET=armv7-unknown-linux-musleabihf
@@ -22,12 +23,16 @@ fi
 [ -f "$KINDLE/system/version.txt" ] || { echo "$KINDLE is not a Kindle." >&2; exit 1; }
 [ -w "$KINDLE" ] || { echo "$KINDLE is mounted read-only." >&2; exit 1; }
 (cd kindle && rustup run stable cargo build --release --target $TARGET)
+kindle/bluetooth/build.sh kindle/target/typewriter-bluetooth
 mkdir -p "$KINDLE/typewriter" "$KINDLE/writing"
-cp device/typewriter/*.sh "kindle/target/$TARGET/release/typewriter" "$KINDLE/typewriter/"
+cp device/typewriter/*.sh "kindle/target/$TARGET/release/typewriter" \
+    kindle/target/typewriter-bluetooth "$KINDLE/typewriter/"
 cp device/documents/*.sh "$KINDLE/documents/"
 if [ -n "$2" ]; then
     echo "$2" >"$KINDLE/typewriter/keyboard.txt"
-else
+    # Otherwise the Kindle would wait for the old one to connect.
+    rm -f "$KINDLE/typewriter/paired"
+elif [ ! -s "$KINDLE/typewriter/keyboard.txt" ]; then
     bluetoothctl show | awk '/^Controller/ {print $2; exit}' >"$KINDLE/typewriter/keyboard.txt"
 fi
 sync

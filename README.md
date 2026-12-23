@@ -7,11 +7,18 @@ Written for the Paperwhite 5 on firmware 5.19.2. It works there. If the keyboard
 ## Use
 
 1. Connect the Kindle over USB and run `./install`. It mounts the Kindle if needed, and unmounts it again.
-2. Unplug it and open **Typewriter check** in the library. It measures the screen and writes `typewriter/check.txt`.
-3. Run `laptop/kindle-keyboard`. It asks for your password, because Bluetooth restarts in keyboard mode. Closing the window restores it.
-4. Open **Typewriter** on the Kindle. The first time, accept the pairing on the laptop.
+2. Unplug it. Run `laptop/kindle-keyboard`. It asks for your password, because Bluetooth restarts in keyboard mode. Closing the window restores it.
+3. Open **Typewriter** on the Kindle. The first time, accept the pairing on the laptop.
 
-To use another keyboard, run `./install "" ADDRESS` with the keyboard's Bluetooth address. If it doesn't connect, tap the footer of the notes to pair again. There is no list of nearby keyboards.
+`./install` needs `rustup`, `clang` and `lld`.
+
+## Other keyboards
+
+Tap the footer, in the notes or in a note, to see the keyboards nearby. Put yours in pairing mode and tap it. If it needs a code, the Kindle shows it. The list closes by itself once the keyboard connects, or with ×, Esc or a tap above it. The Kindle only searches while the list is open. After about two minutes it waits for a tap on the last line.
+
+The keyboard you are using is at the top, marked "Connected". One marked "Paired" connects by itself when you switch it on. If it doesn't, tap it twice to forget the old pairing and pair again. You may have to forget the Kindle on the keyboard's side too.
+
+This is new: codes and Bluetooth Low Energy keyboards have only been tested with a stand-in for the Kindle's Bluetooth service.
 
 | Touch | |
 |---|---|
@@ -47,11 +54,12 @@ A note is saved a second after you stop typing, and every five seconds while you
 
 - `kindle/` is a static Rust program. It reads `/dev/input` and writes `/dev/fb0` itself, without X.
 - Only changed pixels are redrawn, with the panel's black-and-white A2 mode. `--waveform du` is slower with less ghosting.
-- The caret and the word count wait for a pause in typing, and saving has its own thread, so none of them delay a letter.
+- The caret waits for a pause in typing, the word count is drawn after the letter, and saving has its own thread, so none of them delay a letter.
 - The Kindle's own Bluetooth service handles the keyboard. `device/typewriter/run.sh` only lets it open `/dev/uhid`, until the next reboot. Nothing is written to the system partition.
+- The list of keyboards comes from `kindle/bluetooth/helper.c`, a separate program that uses the Kindle's own `libace_bt.so`. It ends when the list closes. The Kindle's own lists only show audio devices.
 - `laptop/bluetooth-keyboard-mode` is the only part that runs as root. Its settings are in `/run`.
 
-Logs are in `typewriter/` on the Kindle: `latency.txt` (key-to-pixel times), `run.log`, `pair.log` and `check.txt`.
+Logs are in `typewriter/` on the Kindle: `latency.txt` (key-to-pixel times), `run.log`, `pair.log` and `find.log` (the list of keyboards).
 
 ## Tests
 
@@ -63,7 +71,11 @@ python3 -m unittest tests/test_hid.py
 cd kindle && cargo test
 ```
 
-`tests/test_app.py` runs the Kindle app on this computer. It gets its events from pipes, so no input device is made. Build with `cargo build --release` first.
+```bash
+cd tests && python3 -m unittest test_app test_bluetooth
+```
+
+The last ones run the Kindle app on this computer. It gets its events from pipes, so no input device is made, and `tests/fake_ace_bt.c` stands in for the Bluetooth library. Build with `cargo build --release` first.
 
 ## Credits
 

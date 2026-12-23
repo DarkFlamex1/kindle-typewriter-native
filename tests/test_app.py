@@ -151,6 +151,17 @@ class AppTest(Case):
             self.write(keyboard, "a")
         self.assertGreater(len(self.note("day").read_text()), 5)
 
+    def test_the_word_count_is_live(self):
+        keyboard = self.connect()
+        self.new_note(keyboard, "day")
+        time.sleep(1)
+        footer = lambda: (self.dir / "screen").read_bytes()[(HEIGHT - 60) * WIDTH:]
+        seen = {footer()}
+        for word in ("a ", "b ", "c ", "d "):  # never a pause of 0.6 s
+            self.write(keyboard, word)
+            seen.add(footer())
+        self.assertEqual(len(seen), 5)
+
     def test_killing_it_loses_nothing(self):
         keyboard = self.connect()
         self.new_note(keyboard, "day")
@@ -293,14 +304,13 @@ class AppTest(Case):
 
 
 class PairTest(Case):
-    options = ["--pair-command", "sh -c 'sleep 0.3; echo pairing $(ls paired)' >>pair.log", "--paired-file", "paired"]
+    options = ["--pair-command", "sh -c 'sleep 0.3; echo pairing' >>pair.log", "--paired-file", "paired"]
 
-    def test_tapping_the_footer_pairs_again(self):
-        time.sleep(1.5)
-        (self.dir / "paired").write_text("")
+    def test_pairs_at_the_start_only(self):
+        time.sleep(1)
         self.tap((300, HEIGHT - 30))
         time.sleep(1)
-        self.assertEqual((self.dir / "pair.log").read_text().split(), ["pairing", "pairing"])
+        self.assertEqual((self.dir / "pair.log").read_text().split(), ["pairing"])
         self.connect()
         self.assertTrue((self.dir / "paired").exists())
 

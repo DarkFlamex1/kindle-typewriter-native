@@ -3,8 +3,9 @@
 
 use crate::canvas::{Ink, Item, Row, CROSS_SIZE};
 use crate::editor::{Editor, MARGIN};
-use crate::font::{width, Face};
+use crate::font::{fit, width, Face};
 use crate::input::{Action, Gesture};
+use crate::picker::{self, Outcome, Picker};
 use crate::store::{name_char, Saver, Store};
 use std::process::{Child, Command};
 use std::time::Duration;
@@ -43,7 +44,7 @@ struct Note {
     unnamed: bool,
     editor: Editor,
     bar: bool,
-    /// Follows the text only at pauses, to leave the panel to the letters
+    /// As shown. It follows in `tick`, once the letter itself is on its way.
     words: usize,
     /// `edits` that were last handed to the saver
     saved: u64,
@@ -63,16 +64,26 @@ pub struct App {
     saver: Saver,
     view: View,
     message: Option<String>,
-    keyboard: bool,
+    /// The names of those that are connected
+    keyboards: Vec<String>,
     pair_command: Option<String>,
     pairing: Option<Child>,
+    /// Starts the helper that finds keyboards
+    picker_command: Option<String>,
+    picker: Option<Picker>,
     save_failed: bool,
     pub closed: bool,
     today: fn() -> String,
 }
 
 impl App {
-    pub fn new(size: (usize, usize), store: Store, pair_command: Option<String>, today: fn() -> String) -> App {
+    pub fn new(
+        size: (usize, usize),
+        store: Store,
+        pair_command: Option<String>,
+        picker_command: Option<String>,
+        today: fn() -> String,
+    ) -> App {
         let message = match store.recover() {
             Ok(names) if names.is_empty() => None,
             Ok(names) => Some(format!("Recovered {}", names.join(", "))),
@@ -85,9 +96,11 @@ impl App {
             store,
             view: View::Notes { names: Vec::new(), chosen: 0 },
             message: None,
-            keyboard: false,
+            keyboards: Vec::new(),
             pair_command,
             pairing: None,
+            picker_command,
+            picker: None,
             save_failed: false,
             closed: false,
             today,
@@ -236,7 +249,6 @@ impl App {
     }
 
     fn pair(&mut self) {
-        self.stop_pairing();
         if let Some(command) = &self.pair_command {
             match Command::new("sh").arg("-c").arg(format!("exec {command}")).spawn() {
                 Ok(child) => self.pairing = Some(child),
@@ -246,15 +258,68 @@ impl App {
     }
 
     pub fn has_keyboard(&self) -> bool {
-        self.keyboard
+        !self.keyboards.is_empty()
     }
 
-    pub fn set_keyboard(&mut self, there: bool) -> Change {
-        if self.keyboard == there {
+    pub fn set_keyboards<'a>(&mut self, names: impl Iterator<Item = &'a str> + Clone) -> Change {
+        if names.clone().eq(self.keyboards.iter().map(|k| k.as_str())) {
             return Change::None;
         }
-        self.keyboard = there;
+        let more = names.clone().count() > self.keyboards.len();
+        self.keyboards = names.map(str::to_string).collect();
+        if more {
+            self.picker = None;
+        } else if let Some(picker) = &mut self.picker {
+            picker.connected = self.keyboards.clone();
+        }
         Change::Shown
+    }
+
+    fn open_picker(&mut self) -> Change {
+        let Some(command) = &self.picker_command else { return Change::None };
+        let picker = Picker::open(command, self.keyboards.clone());
+        // The script tries to pair too, and would be in the way.
+        self.stop_pairing();
+        self.message = None;
+        self.picker = Some(picker);
+        Change::Shown
+    }
+
+    /// Closes the picker if that is open.
+    pub fn close_picker(&mut self) {
+        self.picker = None;
+    }
+
+    fn picked(&mut self, outcome: Outcome) -> Change {
+        match outcome {
+            Outcome::Nothing => return Change::None,
+            Outcome::Changed => {}
+            Outcome::Close | Outcome::Connected => self.picker = None,
+            Outcome::Paired(address) => {
+                // From now on it connects by itself, and pair.sh leaves it alone.
+                let saved = std::fs::write("keyboard.txt", address + "\n").and_then(|_| std::fs::write("paired", ""));
+                if let Err(e) = saved {
+                    println!("could not remember the keyboard: {e}");
+                }
+            }
+        }
+        Change::Shown
+    }
+
+    /// Has something to read while the picker is open.
+    pub fn picker_fd(&self) -> Option<std::os::fd::RawFd> {
+        self.picker.as_ref()?.fd()
+    }
+
+    pub fn read_picker(&mut self) -> Change {
+        let outcomes = self.picker.as_mut().map(|p| p.read()).unwrap_or_default();
+        let mut change = Change::None;
+        for outcome in outcomes {
+            if self.picked(outcome) == Change::Shown {
+                change = Change::Shown;
+            }
+        }
+        change
     }
 
     fn notes_per_page(&self) -> usize {
@@ -275,6 +340,10 @@ impl App {
         match action {
             Action::Quit => return self.close(),
             Action::Refresh => return Change::Flash,
+            _ if self.picker.is_some() => {
+                let outcome = self.picker.as_mut().map_or(Outcome::Nothing, |p| p.key(action));
+                return self.picked(outcome);
+            }
             Action::Escape => {
                 return if let View::Notes { .. } = self.view { Change::None } else { self.back() };
             }
@@ -325,7 +394,14 @@ impl App {
 
     pub fn gesture(&mut self, gesture: Gesture, now: i64) -> Change {
         match gesture {
-            Gesture::Tap(x, y) => self.tap(x, y, now),
+            Gesture::Tap(x, y) => match &mut self.picker {
+                Some(picker) => {
+                    let outcome = picker.tap(x, y - (self.height - picker::HEIGHT), self.width);
+                    self.picked(outcome)
+                }
+                None => self.tap(x, y, now),
+            },
+            _ if self.picker.is_some() => Change::None,
             Gesture::SwipeUp | Gesture::SwipeDown => {
                 let forward = gesture == Gesture::SwipeUp;
                 let per_page = self.notes_per_page();
@@ -369,16 +445,7 @@ impl App {
         let in_footer = y >= self.height - FOOT;
         let per_page = self.notes_per_page();
         match &mut self.view {
-            View::Notes { .. } if in_footer => {
-                if self.keyboard || self.pair_command.is_none() {
-                    return Change::None;
-                }
-                self.message = None;
-                // Without this file the script pairs again from the start.
-                let _ = std::fs::remove_file("paired");
-                self.pair();
-                Change::Shown
-            }
+            View::Notes { .. } if in_footer => self.open_picker(),
             View::Notes { chosen, .. } => {
                 let row = (y - TOP) / NOTE_H;
                 if row as usize >= per_page {
@@ -391,7 +458,7 @@ impl App {
                 note.bar = false;
                 Change::Shown
             }
-            View::Note(_) if in_footer => Change::None,
+            View::Note(_) if in_footer => self.open_picker(),
             View::Note(note) if note.editor.title_shown() && y < TOP + TITLE.0 => {
                 if note.title.is_some() {
                     return Change::None;
@@ -411,14 +478,14 @@ impl App {
     }
 
     /// Saving and other things that happen by themselves. Call it often.
-    pub fn tick(&mut self, now: i64, paused: bool) -> Change {
+    pub fn tick(&mut self, now: i64) -> Change {
         let mut change = Change::None;
         if self.pairing.as_mut().is_some_and(|c| !matches!(c.try_wait(), Ok(None))) {
             self.pairing = None;
             change = Change::Shown;
         }
         let View::Note(note) = &mut self.view else { return change };
-        if paused && note.words != note.editor.doc.words() {
+        if note.words != note.editor.doc.words() {
             note.words = note.editor.doc.words();
             change = Change::Shown;
         }
@@ -447,6 +514,9 @@ impl App {
     }
 
     pub fn caret(&self) -> Option<(i32, i32)> {
+        if self.picker.is_some() {
+            return None;
+        }
         match &self.view {
             View::Note(note) => match &note.title {
                 None => note.editor.caret(),
@@ -486,7 +556,7 @@ impl App {
                     } else {
                         row.text(MARGIN, Face::Body, &fit(&names[index - 1], Face::Body, self.width - 2 * MARGIN));
                     }
-                    if index == *chosen && self.keyboard {
+                    if index == *chosen && self.has_keyboard() {
                         row.bar(MARGIN - 32, 8, 44, 38);
                     }
                     rows.push(row);
@@ -496,6 +566,15 @@ impl App {
             }
         }
         rows.push(self.footer());
+        if let Some(picker) = &self.picker {
+            // The sheet covers the lower rows, and part of one.
+            let top = self.height - picker::HEIGHT;
+            rows.retain(|r| r.y < top);
+            if let Some(last) = rows.last_mut() {
+                last.h = last.h.min(top - last.y);
+            }
+            rows.extend(picker.rows(top, self.width, self.height));
+        }
         rows
     }
 
@@ -521,7 +600,7 @@ impl App {
         let (left, right) = match &self.view {
             View::Note(note) => {
                 let words = format!("{} {}", note.words, if note.words == 1 { "word" } else { "words" });
-                let left = match (&self.message, self.keyboard) {
+                let left = match (&self.message, self.has_keyboard()) {
                     (Some(message), _) => format!("{words} · {message}"),
                     (None, true) => words,
                     (None, false) => format!("{words} · No keyboard"),
@@ -534,12 +613,12 @@ impl App {
                 let right = if pages > 1 { format!("{} / {pages}", chosen / per_page + 1) } else { String::new() };
                 let left = if let Some(message) = &self.message {
                     message.clone()
-                } else if self.keyboard {
+                } else if self.has_keyboard() {
                     "Keyboard connected".to_string()
                 } else if self.pairing.is_some() {
-                    "Looking for the keyboard. Accept the pairing on it.".to_string()
-                } else if self.pair_command.is_some() {
-                    "No keyboard. Turn on Bluetooth in Settings, then tap here.".to_string()
+                    "Waiting for the keyboard. Tap here for another one.".to_string()
+                } else if self.picker_command.is_some() {
+                    "No keyboard. Tap here to find one.".to_string()
                 } else {
                     "No keyboard".to_string()
                 };
@@ -643,16 +722,4 @@ impl Note {
 fn title_look(title: &str, most: i32) -> (Face, String) {
     let face = [Face::H1, Face::H2, Face::H3].into_iter().find(|f| width(*f, title) <= most).unwrap_or(Face::Bold);
     (face, fit(title, face, most))
-}
-
-/// Cut off with an ellipsis if it is wider than `most`.
-fn fit(text: &str, face: Face, most: i32) -> String {
-    if width(face, text) <= most {
-        return text.to_string();
-    }
-    let mut out = text.to_string();
-    while !out.is_empty() && width(face, &out) + width(face, "…") > most {
-        out.pop();
-    }
-    out + "…"
 }

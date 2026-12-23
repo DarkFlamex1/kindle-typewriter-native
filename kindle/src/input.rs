@@ -41,6 +41,8 @@ pub struct Device {
     pub fd: c_int,
     pub path: String,
     pub kind: Kind,
+    /// What a keyboard calls itself
+    pub name: String,
     /// Lowest and highest x and y of a touchscreen
     range: [(i32, i32); 2],
 }
@@ -96,7 +98,12 @@ impl Device {
             }
             println!("touch range {range:?}");
         }
-        Some(Device { fd, path: path.to_string(), kind, range })
+        let mut text = [0u8; 256];
+        // The last byte stays 0.
+        unsafe { libc::ioctl(fd, ioc(2, 0x06, 255) as _, text.as_mut_ptr()) };
+        let name = String::from_utf8_lossy(text.split(|&c| c == 0).next().unwrap_or(&[])).trim().to_string();
+        let name = if name.is_empty() { "Keyboard".to_string() } else { name };
+        Some(Device { fd, path: path.to_string(), kind, name, range })
     }
 
     /// For tests: a pipe that carries events, with its kind in its name.
@@ -109,7 +116,7 @@ impl Device {
         };
         let name = CString::new(path).ok()?;
         let fd = unsafe { libc::open(name.as_ptr(), libc::O_RDONLY | libc::O_NONBLOCK | libc::O_CLOEXEC) };
-        (fd >= 0).then(|| Device { fd, path: path.to_string(), kind, range: [(0, 0); 2] })
+        (fd >= 0).then(|| Device { fd, path: path.to_string(), kind, name: "Test Keyboard".to_string(), range: [(0, 0); 2] })
     }
 
     /// A touch position in pixels.
@@ -363,7 +370,7 @@ mod tests {
 
     #[test]
     fn touch_positions_fit_the_screen() {
-        let mut d = Device { fd: -1, path: String::new(), kind: Kind::Touch, range: [(0, 4095), (0, 4095)] };
+        let mut d = Device { fd: -1, path: String::new(), kind: Kind::Touch, name: String::new(), range: [(0, 4095), (0, 4095)] };
         assert_eq!(d.to_screen((2048, 4095), (1000, 2000)), (500, 1999));
         d.range = [(0, 0); 2];
         assert_eq!(d.to_screen((7, 8), (1000, 2000)), (7, 8));

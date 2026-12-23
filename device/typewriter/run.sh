@@ -6,7 +6,7 @@ if [ -f pid ] && grep -q typewriter/run.sh "/proc/$(cat pid)/cmdline" 2>/dev/nul
     exit 0
 fi
 echo $$ >pid
-for f in run.log pair.log latency.txt; do [ -f $f ] && mv $f old-$f; done
+for f in run.log pair.log find.log latency.txt; do [ -f $f ] && mv $f old-$f; done
 exec >run.log 2>&1
 GOVERNOR=/sys/devices/system/cpu/cpu0/cpufreq/scaling_governor
 OLD_GOVERNOR=$(cat $GOVERNOR 2>/dev/null)
@@ -36,7 +36,8 @@ echo performance >$GOVERNOR 2>/dev/null
 # Paused, the window manager can't draw over the page.
 killall -STOP awesome 2>/dev/null
 
-# It starts pair.sh, again when the footer of the notes is tapped.
+# It starts pair.sh once, and find-keyboard.sh while its list of keyboards is open.
 ./typewriter --notes /mnt/us/writing --buffers /mnt/us/typewriter/buffers \
-    --paired-file paired --pair-command "sh pair.sh >>pair.log 2>&1" "$@"
+    --paired-file paired --pair-command "sh pair.sh >>pair.log 2>&1" \
+    --picker-command "sh find-keyboard.sh 2>>find.log" "$@"
 echo "typewriter ended with $?"

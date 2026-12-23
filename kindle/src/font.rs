@@ -77,6 +77,18 @@ pub fn width(face: Face, text: &str) -> i32 {
     text.chars().map(|c| glyph(face, c).advance).sum()
 }
 
+/// Cut off with an ellipsis if it is wider than `most`.
+pub fn fit(text: &str, face: Face, most: i32) -> String {
+    if width(face, text) <= most {
+        return text.to_string();
+    }
+    let mut out = text.to_string();
+    while !out.is_empty() && width(face, &out) + width(face, "…") > most {
+        out.pop();
+    }
+    out + "…"
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
