@@ -221,11 +221,14 @@ impl Screen {
         }
     }
 
-    /// Copy 8-bit gray pixels to the framebuffer. Nothing shows until `update`.
-    pub fn blit(&mut self, x: usize, y: usize, w: usize, src: &[u8]) {
-        let (stride, bytes) = (self.stride, self.bytes);
-        for (i, line) in src.chunks_exact(w).enumerate() {
-            let at = (y + i) * stride + x * bytes;
+    /// Copy a region of an 8-bit gray page, as wide as the screen, to the
+    /// framebuffer. Nothing shows until `update`.
+    pub fn copy(&mut self, page: &[u8], r: Rect) {
+        let (stride, bytes, width) = (self.stride, self.bytes, self.width);
+        let (left, w) = (r.left as usize, r.width as usize);
+        for y in r.top as usize..(r.top + r.height) as usize {
+            let line = &page[y * width + left..][..w];
+            let at = y * stride + left * bytes;
             let dst = &mut self.pixels()[at..at + w * bytes];
             if bytes == 1 {
                 dst.copy_from_slice(line);

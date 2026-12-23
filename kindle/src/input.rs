@@ -20,12 +20,15 @@ impl Event {
     }
 }
 
+pub const EV_SYN: u16 = 0;
 pub const EV_KEY: u16 = 1;
 pub const EV_ABS: u16 = 3;
 pub const KEY_POWER: u16 = 116;
+const ABS_MT_SLOT: u16 = 0x2F;
 const ABS_MT_X: u16 = 0x35;
+const ABS_MT_Y: u16 = 0x36;
 /// The finger's id, or -1 when it lifts. The Paperwhite 5 has no BTN_TOUCH.
-pub const ABS_MT_TRACKING_ID: u16 = 0x39;
+const ABS_MT_TRACKING_ID: u16 = 0x39;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Kind {
@@ -38,6 +41,8 @@ pub struct Device {
     pub fd: c_int,
     pub path: String,
     pub kind: Kind,
+    /// Lowest and highest x and y of a touchscreen
+    range: [(i32, i32); 2],
 }
 
 const fn ioc(dir: u32, nr: u32, size: u32) -> u32 {
@@ -81,7 +86,17 @@ impl Device {
             let mut clock = libc::CLOCK_MONOTONIC;
             libc::ioctl(fd, ioc(1, 0xa0, 4) as _, &mut clock as *mut c_int);
         }
-        Some(Device { fd, path: path.to_string(), kind })
+        let mut range = [(0, 0); 2];
+        if kind == Kind::Touch {
+            for (code, r) in [ABS_MT_X, ABS_MT_Y].into_iter().zip(&mut range) {
+                // value, minimum, maximum, fuzz, flat, resolution
+                let mut info = [0i32; 6];
+                unsafe { libc::ioctl(fd, ioc(2, 0x40 + code as u32, 24) as _, info.as_mut_ptr()) };
+                *r = (info[1], info[2]);
+            }
+            println!("touch range {range:?}");
+        }
+        Some(Device { fd, path: path.to_string(), kind, range })
     }
 
     /// For tests: a pipe that carries events, with its kind in its name.
@@ -94,7 +109,15 @@ impl Device {
         };
         let name = CString::new(path).ok()?;
         let fd = unsafe { libc::open(name.as_ptr(), libc::O_RDONLY | libc::O_NONBLOCK | libc::O_CLOEXEC) };
-        (fd >= 0).then(|| Device { fd, path: path.to_string(), kind })
+        (fd >= 0).then(|| Device { fd, path: path.to_string(), kind, range: [(0, 0); 2] })
+    }
+
+    /// A touch position in pixels.
+    fn to_screen(&self, at: (i32, i32), size: (usize, usize)) -> (i32, i32) {
+        let scale = |v: i32, (low, high): (i32, i32), size: usize| {
+            if high > low { ((v - low) as i64 * size as i64 / (high - low + 1) as i64) as i32 } else { v }
+        };
+        (scale(at.0, self.range[0], size.0), scale(at.1, self.range[1], size.1))
     }
 
     /// Everything waiting to be read. None when the device is gone.
@@ -130,11 +153,82 @@ pub fn now_micros() -> i64 {
     t.tv_sec as i64 * 1_000_000 + t.tv_nsec as i64 / 1000
 }
 
-#[derive(Debug, PartialEq)]
+#[derive(Debug, PartialEq, Clone, Copy)]
+pub enum Gesture {
+    Tap(i32, i32),
+    /// The finger moved up, to see what comes next
+    SwipeUp,
+    SwipeDown,
+}
+
+/// Follows the first finger. Others are ignored.
+#[derive(Default)]
+pub struct Finger {
+    slot: i32,
+    /// The driver only reports what changed, so this outlives a touch.
+    at: (i32, i32),
+    down: bool,
+    start: Option<(i32, i32)>,
+}
+
+impl Finger {
+    pub fn event(&mut self, device: &Device, e: &Event, size: (usize, usize)) -> Option<Gesture> {
+        match (e.kind, e.code) {
+            (EV_ABS, ABS_MT_SLOT) => self.slot = e.value,
+            (EV_ABS, _) if self.slot != 0 => {}
+            (EV_ABS, ABS_MT_X) => self.at.0 = e.value,
+            (EV_ABS, ABS_MT_Y) => self.at.1 = e.value,
+            (EV_ABS, ABS_MT_TRACKING_ID) => self.down = e.value >= 0,
+            // The end of one report: only now is the position complete.
+            (EV_SYN, 0) => {
+                let (x, y) = device.to_screen(self.at, size);
+                match (self.start, self.down) {
+                    (None, true) => self.start = Some((x, y)),
+                    (Some(from), false) => {
+                        self.start = None;
+                        return gesture(from, (x, y));
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+        None
+    }
+}
+
+fn gesture(from: (i32, i32), to: (i32, i32)) -> Option<Gesture> {
+    let (dx, dy) = (to.0 - from.0, to.1 - from.1);
+    if dx.abs().max(dy.abs()) < 40 {
+        return Some(Gesture::Tap(from.0, from.1));
+    }
+    if dy.abs() < 120 || dy.abs() < dx.abs() {
+        return None;
+    }
+    Some(if dy < 0 { Gesture::SwipeUp } else { Gesture::SwipeDown })
+}
+
+#[derive(Debug, PartialEq, Clone, Copy)]
 pub enum Action {
-    Char(u8),
+    Char(char),
     Backspace,
     DeleteWord,
+    Delete,
+    Tab,
+    Untab,
+    Toggle,
+    /// By a word instead of a letter if true
+    Left(bool),
+    Right(bool),
+    Up,
+    Down,
+    /// The whole text instead of the line if true
+    Home(bool),
+    End(bool),
+    PageUp,
+    PageDown,
+    Escape,
+    New,
     Refresh,
     Quit,
 }
@@ -169,9 +263,28 @@ impl Keymap {
             self.caps ^= value == 1;
             return None;
         }
-        if self.ctrl != 0 {
+        let ctrl = self.ctrl != 0;
+        let moved = match code {
+            1 => Some(Action::Escape),
+            102 => Some(Action::Home(ctrl)),
+            103 => Some(Action::Up),
+            104 => Some(Action::PageUp),
+            105 => Some(Action::Left(ctrl)),
+            106 => Some(Action::Right(ctrl)),
+            107 => Some(Action::End(ctrl)),
+            108 => Some(Action::Down),
+            109 => Some(Action::PageDown),
+            111 => Some(Action::Delete),
+            _ => None,
+        };
+        if moved.is_some() {
+            return moved;
+        }
+        if ctrl {
             return match code {
                 14 | 17 => Some(Action::DeleteWord),
+                28 | 96 => Some(Action::Toggle),
+                49 => Some(Action::New),
                 38 => Some(Action::Refresh),
                 16 => Some(Action::Quit),
                 _ => None,
@@ -181,10 +294,11 @@ impl Keymap {
             return None;
         }
         let shift = self.shift != 0;
-        let plain: &[u8; 58] = b"\0\x001234567890-=\0\tqwertyuiop[]\n\0asdfghjkl;'`\0\\zxcvbnm,./\0*\0 ";
-        let upper: &[u8; 58] = b"\0\0!@#$%^&*()_+\0\tQWERTYUIOP{}\n\0ASDFGHJKL:\"~\0|ZXCVBNM<>?\0*\0 ";
+        let plain: &[u8; 58] = b"\0\x001234567890-=\0\0qwertyuiop[]\n\0asdfghjkl;'`\0\\zxcvbnm,./\0*\0 ";
+        let upper: &[u8; 58] = b"\0\0!@#$%^&*()_+\0\0QWERTYUIOP{}\n\0ASDFGHJKL:\"~\0|ZXCVBNM<>?\0*\0 ";
         let c = match code {
             14 => return Some(Action::Backspace),
+            15 => return Some(if shift { Action::Untab } else { Action::Tab }),
             96 => b'\n',
             // Keypad, always as numbers
             71..=83 => b"789-456+1230."[code as usize - 71],
@@ -196,7 +310,7 @@ impl Keymap {
             }
             _ => 0,
         };
-        (c != 0).then_some(Action::Char(c))
+        (c != 0).then_some(Action::Char(c as char))
     }
 }
 
@@ -207,25 +321,51 @@ mod tests {
     #[test]
     fn letters_shift_and_caps() {
         let mut k = Keymap::default();
-        assert_eq!(k.key(30, 1), Some(Action::Char(b'a')));
+        assert_eq!(k.key(30, 1), Some(Action::Char('a')));
         assert_eq!(k.key(30, 0), None);
         k.key(42, 1);
-        assert_eq!(k.key(30, 1), Some(Action::Char(b'A')));
-        assert_eq!(k.key(2, 1), Some(Action::Char(b'!')));
+        assert_eq!(k.key(30, 1), Some(Action::Char('A')));
+        assert_eq!(k.key(2, 1), Some(Action::Char('!')));
         k.key(58, 1);
-        assert_eq!(k.key(30, 1), Some(Action::Char(b'a')));
+        assert_eq!(k.key(30, 1), Some(Action::Char('a')));
         k.key(42, 0);
-        assert_eq!(k.key(30, 1), Some(Action::Char(b'A')));
-        assert_eq!(k.key(2, 1), Some(Action::Char(b'1')));
+        assert_eq!(k.key(30, 1), Some(Action::Char('A')));
+        assert_eq!(k.key(2, 1), Some(Action::Char('1')));
     }
 
     #[test]
     fn table_edges() {
         let mut k = Keymap::default();
-        for (code, c) in [(16, b'q'), (28, b'\n'), (40, b'\''), (41, b'`'), (43, b'\\'), (44, b'z'), (53, b'/'), (57, b' '), (82, b'0'), (83, b'.')] {
+        for (code, c) in [(16, 'q'), (28, '\n'), (40, '\''), (41, '`'), (43, '\\'), (44, 'z'), (53, '/'), (57, ' '), (82, '0'), (83, '.')] {
             assert_eq!(k.key(code, 1), Some(Action::Char(c)), "code {code}");
         }
         k.key(29, 1);
         assert_eq!(k.key(16, 1), Some(Action::Quit));
+    }
+
+    #[test]
+    fn moving_and_ctrl() {
+        let mut k = Keymap::default();
+        assert_eq!(k.key(105, 1), Some(Action::Left(false)));
+        assert_eq!(k.key(15, 1), Some(Action::Tab));
+        k.key(97, 1);
+        assert_eq!(k.key(105, 2), Some(Action::Left(true)));
+        assert_eq!(k.key(28, 1), Some(Action::Toggle));
+    }
+
+    #[test]
+    fn gestures() {
+        assert_eq!(gesture((100, 100), (110, 95)), Some(Gesture::Tap(100, 100)));
+        assert_eq!(gesture((100, 900), (150, 300)), Some(Gesture::SwipeUp));
+        assert_eq!(gesture((100, 300), (150, 900)), Some(Gesture::SwipeDown));
+        assert_eq!(gesture((100, 300), (900, 400)), None);
+    }
+
+    #[test]
+    fn touch_positions_fit_the_screen() {
+        let mut d = Device { fd: -1, path: String::new(), kind: Kind::Touch, range: [(0, 4095), (0, 4095)] };
+        assert_eq!(d.to_screen((2048, 4095), (1000, 2000)), (500, 1999));
+        d.range = [(0, 0); 2];
+        assert_eq!(d.to_screen((7, 8), (1000, 2000)), (7, 8));
     }
 }

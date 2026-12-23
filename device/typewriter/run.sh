@@ -15,7 +15,6 @@ echo "bluetooth state was $BLUETOOTH_WAS"
 
 finish() {
     trap - EXIT INT TERM HUP
-    [ -n "$PAIRING" ] && kill "$PAIRING" 2>/dev/null
     [ -n "$OLD_GOVERNOR" ] && echo "$OLD_GOVERNOR" >$GOVERNOR
     killall -CONT awesome 2>/dev/null
     lipc-set-prop com.lab126.powerd preventScreenSaver 0
@@ -37,8 +36,7 @@ echo performance >$GOVERNOR 2>/dev/null
 # Paused, the window manager can't draw over the page.
 killall -STOP awesome 2>/dev/null
 
-sh pair.sh >pair.log 2>&1 &
-PAIRING=$!
-
-./typewriter --paired-file paired --message "Waiting for the keyboard.\n\nOpen Kindle keyboard on the laptop, and accept the pairing there.\n\nStill waiting after 30 seconds? Turn on Bluetooth in the Kindle's settings.\n\nTap anywhere to close." "$@"
+# It starts pair.sh, again when the footer of the notes is tapped.
+./typewriter --notes /mnt/us/writing --buffers /mnt/us/typewriter/buffers \
+    --paired-file paired --pair-command "sh pair.sh >>pair.log 2>&1" "$@"
 echo "typewriter ended with $?"
