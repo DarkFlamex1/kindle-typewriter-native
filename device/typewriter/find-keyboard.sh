@@ -16,4 +16,4 @@ if is_off; then
 fi
 ./typewriter-bluetooth
 echo "== service log" >&2
-tail -n "+$START" $LOG | grep -iE 'typewriter-bluetooth|btmanagerd' | tail -n 400 >&2
+tail -n "+$START" $LOG | grep -iE 'typewriter-bluetooth|btmanagerd|acsbtfd' | tail -n 5000 >&2
