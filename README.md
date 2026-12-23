@@ -1,4 +1,5 @@
 # Kindle typewriter
+NOTE: This software is just tooling for me that's VIBECODED. USE AT YOUR OWN RISK.
 
 Type on a jailbroken Kindle with a Bluetooth keyboard, as fast as the screen allows. Notes are plain Markdown files, shown formatted while you write. There is also a Linux app that turns a laptop into that keyboard.
 
