@@ -6,16 +6,17 @@ Written for the Paperwhite 5 on firmware 5.19.2. It works there. If the keyboard
 
 ## Use
 
-1. Connect the Kindle over USB, mount it, and run `./install`.
+1. Connect the Kindle over USB and run `./install`. It mounts the Kindle if needed, and unmounts it again.
 2. Unplug it and open **Typewriter check** in the library. It measures the screen and writes `typewriter/check.txt`.
 3. Run `laptop/kindle-keyboard`. It asks for your password, because Bluetooth restarts in keyboard mode. Closing the window restores it.
 4. Open **Typewriter** on the Kindle. The first time, accept the pairing on the laptop.
 
-To use another keyboard, give `./install` the Kindle's path and the keyboard's Bluetooth address. If it doesn't connect, tap the footer of the notes to pair again. There is no list of nearby keyboards.
+To use another keyboard, run `./install "" ADDRESS` with the keyboard's Bluetooth address. If it doesn't connect, tap the footer of the notes to pair again. There is no list of nearby keyboards.
 
 | Touch | |
 |---|---|
 | Top of the page | Open the bar: back to the notes, refresh the screen, close (×) |
+| The title | Rename the note |
 | A checkbox | Check it off, or back on |
 | Text | Put the cursor there |
 | Swipe up or down | Next or previous page. The cursor stays where it was |
@@ -38,7 +39,9 @@ Shown formatted: `#` headings, `-` lists, `- [ ]` tasks, `1.` lists, `>` quotes,
 
 Notes are in `writing/` on the Kindle's USB drive, one `.md` file each. Close the typewriter before you plug in the cable. Only files directly in that folder are listed.
 
-A note is saved a second after you stop typing, and every five seconds while you type. Each save first goes to a buffer in `typewriter/buffers/`, then to the note. Both are written in full as a new file before they replace the old one. After a crash or an empty battery, the next start puts back what the note is missing. If the note was also changed elsewhere, both versions are kept, one as `name (recovered).md`.
+The title at the top of a note is its file name, and isn't part of the text. A new note opens with the title ready to type, and Enter goes on to the text. Without a title it is called after the date. Names have letters, numbers, `-` and `_`. A space becomes `-`, and other characters are ignored. A name that is taken gets a number. The file is renamed when you leave the title. A new note left without a title or text is removed.
+
+A note is saved a second after you stop typing, and every five seconds while you type. Each save first goes to a buffer in `typewriter/buffers/`, then to the note. Both are written in full as a new file before they replace the old one. After a crash or an empty battery, the next start puts back what the note is missing. If the note was also changed elsewhere, both versions are kept, one as `name-recovered.md`.
 
 ## How it works
 

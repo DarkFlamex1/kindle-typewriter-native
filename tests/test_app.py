@@ -15,9 +15,9 @@ X, Y, TRACKING_ID = 0x35, 0x36, 0x39
 KEY_ESC, KEY_ENTER, KEY_CTRL, KEY_SHIFT, KEY_Q, KEY_L, KEY_POWER = 1, 28, 29, 42, 16, 38, 116
 UP, LEFT = 103, 105
 LETTERS = {c: 16 + i for i, c in enumerate("qwertyuiop")} | {c: 30 + i for i, c in enumerate("asdfghjkl")}
-LETTERS |= {c: 44 + i for i, c in enumerate("zxcvbnm")} | {" ": 57, "\n": KEY_ENTER, "-": 12, "[": 26, "]": 27}
+LETTERS |= {c: 44 + i for i, c in enumerate("zxcvbnm")} | {" ": 57, "\n": KEY_ENTER, "/": 53, ".": 52, "-": 12, "[": 26, "]": 27}
 CLOSE, REFRESH, BACK, TOP, MIDDLE = (1150, 50), (618, 50), (150, 50), (600, 30), (600, 900)
-NEW_NOTE, FIRST_NOTE = (300, 140), (300, 232)
+NEW_NOTE, FIRST_NOTE, TITLE = (300, 140), (300, 232), (300, 160)
 
 
 class Pipe:
@@ -205,7 +205,7 @@ class AppTest(Case):
         self.new_note(keyboard, "list")
         self.write(keyboard, "- [ ] one\ntwo\n\nend")
         self.wait_note("list", "- [ ] one\n- [ ] two\nend")
-        self.tap((100, 190))
+        self.tap((100, 310))
         self.wait_note("list", "- [ ] one\n- [x] two\nend")
         self.type(keyboard, UP, UP)
         self.chord(keyboard, KEY_CTRL, KEY_ENTER)
@@ -254,6 +254,42 @@ class AppTest(Case):
         self.tap(MIDDLE)
         self.write(keyboard, "a")
         self.wait_note(time.strftime("%Y-%m-%d"), "a")
+
+    def names(self):
+        return sorted(p.name for p in (self.dir / "writing").iterdir())
+
+    def test_names_have_no_spaces_or_special_characters(self):
+        keyboard = self.connect()
+        self.new_note(keyboard, "my /new. note")
+        self.write(keyboard, "a")
+        self.wait_note("my-new-note", "a")
+        self.assertEqual(self.names(), ["my-new-note.md"])
+
+    def test_the_title_renames_the_file(self):
+        keyboard = self.connect()
+        self.new_note(keyboard, "day")
+        self.write(keyboard, "text")
+        self.tap(TITLE)
+        self.write(keyboard, "s\nmore ")
+        self.wait_note("days", "more text")
+        self.type(keyboard, UP)
+        self.write(keyboard, "x")
+        self.type(keyboard, KEY_ESC)
+        self.assertEqual(self.names(), ["daysx.md"])
+        self.new_note(keyboard, "daysx")
+        self.write(keyboard, "b")
+        self.wait_note("daysx-2", "b")
+        self.assertEqual(self.note("daysx").read_text(), "more text")
+
+    def test_an_unused_new_note_leaves_no_file(self):
+        keyboard = self.connect()
+        self.tap(NEW_NOTE)
+        self.assertEqual(len(self.names()), 1)
+        self.type(keyboard, KEY_ESC)
+        self.assertEqual(self.names(), [])
+        self.new_note(keyboard, "kept")
+        self.type(keyboard, KEY_ESC)
+        self.assertEqual(self.names(), ["kept.md"])
 
 
 class PairTest(Case):

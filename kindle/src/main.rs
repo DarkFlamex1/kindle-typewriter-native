@@ -354,7 +354,7 @@ fn main() -> io::Result<()> {
         let mut text = String::new();
         io::stdin().read_to_string(&mut text)?;
         let mut canvas = Canvas::new(Screen::simulated(1236, 1648), waveform);
-        let mut editor = Editor::new("", 1236, 0, 1648);
+        let mut editor = Editor::new("", 1236, 0, 1648, 0);
         let start = now_micros();
         for c in text.chars() {
             editor.doc.insert(c);

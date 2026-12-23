@@ -11,7 +11,15 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
-const LONGEST_NAME: usize = 80;
+/// What a typed character becomes in a name: letters, numbers, - and _ stay,
+/// a space becomes -, and nothing else is allowed.
+pub fn name_char(c: char) -> Option<char> {
+    match c {
+        ' ' => Some('-'),
+        _ if c.is_alphanumeric() || c == '-' || c == '_' => Some(c),
+        _ => None,
+    }
+}
 
 fn hash(bytes: &[u8]) -> u64 {
     bytes.iter().fold(0xcbf2_9ce4_8422_2325, |h, &b| (h ^ b as u64).wrapping_mul(0x0100_0000_01b3))
@@ -71,19 +79,31 @@ impl Store {
         Ok(found.into_iter().map(|f| f.1).collect())
     }
 
-    /// A name that is free and that every laptop accepts.
+    /// A name that is free, made only of characters that names can have.
     fn free_name(&self, wanted: &str) -> String {
-        let clean: String = wanted
-            .chars()
-            .map(|c| if c.is_control() || "\\/:*?\"<>|".contains(c) { '-' } else { c })
-            .take(LONGEST_NAME)
-            .collect();
-        let clean = clean.trim_matches(|c: char| c == '.' || c.is_whitespace());
-        let clean = if clean.is_empty() { "Untitled" } else { clean };
+        let clean: String = wanted.chars().filter_map(name_char).collect();
+        let clean = if clean.is_empty() { "untitled" } else { &clean };
         (1..)
-            .map(|n| if n == 1 { clean.to_string() } else { format!("{clean} {n}") })
+            .map(|n| if n == 1 { clean.to_string() } else { format!("{clean}-{n}") })
             .find(|name| !self.note(name).exists())
             .unwrap()
+    }
+
+    /// Returns the new name, which gets a number if another note has it.
+    pub fn rename(&self, old: &str, wanted: &str) -> io::Result<String> {
+        let clean: String = wanted.chars().filter_map(name_char).collect();
+        // The Kindle's disk ignores case, so there the old name looks taken.
+        let new = if clean.eq_ignore_ascii_case(old) { clean } else { self.free_name(wanted) };
+        fs::rename(self.note(old), self.note(&new))?;
+        sync_dir(&self.notes);
+        Ok(new)
+    }
+
+    /// Removes a note that has nothing in it.
+    pub fn remove_empty(&self, name: &str) {
+        if fs::metadata(self.note(name)).is_ok_and(|m| m.len() == 0) {
+            let _ = fs::remove_file(self.note(name));
+        }
     }
 
     pub fn create(&self, wanted: &str) -> io::Result<String> {
@@ -120,7 +140,7 @@ impl Store {
             let there = hash(&there);
             if there != base && there != hash(text.as_bytes()) {
                 // Something else changed the file while it was open here.
-                let other = self.free_name(&format!("{name} (other version)"));
+                let other = self.free_name(&format!("{name}-other-version"));
                 println!("{name:?} was changed elsewhere, keeping that as {other:?}");
                 fs::rename(self.note(name), self.note(&other))?;
             }
@@ -152,7 +172,7 @@ impl Store {
                     name.to_string()
                 } else {
                     // The note was damaged, or edited on a laptop since. Keep both.
-                    self.free_name(&format!("{name} (recovered)"))
+                    self.free_name(&format!("{name}-recovered"))
                 };
                 self.replace(&self.note(&to), &[text])?;
                 println!("recovered {to:?}");
@@ -308,13 +328,25 @@ mod tests {
     #[test]
     fn names_are_free_and_safe() {
         let t = Temp::new();
-        assert_eq!(t.1.create("a/b: c?").unwrap(), "a-b- c-");
+        assert_eq!(t.1.create("a/b: c?").unwrap(), "ab-c");
         assert_eq!(t.1.create("day").unwrap(), "day");
-        assert_eq!(t.1.create("day").unwrap(), "day 2");
-        assert_eq!(t.1.create("..").unwrap(), "Untitled");
+        assert_eq!(t.1.create("day").unwrap(), "day-2");
+        assert_eq!(t.1.create("..").unwrap(), "untitled");
         t.put("._day", "");
         fs::write(t.1.notes.join("other.txt"), "").unwrap();
-        assert_eq!(t.names(), ["Untitled", "a-b- c-", "day", "day 2"]);
+        assert_eq!(t.names(), ["ab-c", "day", "day-2", "untitled"]);
+    }
+
+    #[test]
+    fn renames_without_overwriting() {
+        let t = Temp::new();
+        t.put("My old note", "a");
+        t.put("day", "b");
+        assert_eq!(t.1.rename("My old note", "day").unwrap(), "day-2");
+        assert_eq!(t.1.rename("day", "Day").unwrap(), "Day");
+        assert_eq!((t.1.load("day-2").unwrap(), t.1.load("Day").unwrap()), ("a".into(), "b".into()));
+        t.1.remove_empty("Day");
+        assert_eq!(t.names(), ["Day", "day-2"]);
     }
 
     #[test]
@@ -343,7 +375,7 @@ mod tests {
         saver.save("n", "from here".into());
         saver.finish(Duration::from_secs(5)).unwrap();
         assert_eq!(t.1.load("n").unwrap(), "from here");
-        assert_eq!(t.1.load("n (other version)").unwrap(), "from the laptop");
+        assert_eq!(t.1.load("n-other-version").unwrap(), "from the laptop");
     }
 
     #[test]
@@ -387,9 +419,9 @@ mod tests {
         let t = Temp::new();
         t.put("n", "edited on the laptop");
         t.buffer("n", "old", "new");
-        assert_eq!(t.1.recover().unwrap(), ["n (recovered)"]);
+        assert_eq!(t.1.recover().unwrap(), ["n-recovered"]);
         assert_eq!(t.1.load("n").unwrap(), "edited on the laptop");
-        assert_eq!(t.1.load("n (recovered)").unwrap(), "new");
+        assert_eq!(t.1.load("n-recovered").unwrap(), "new");
     }
 
     #[test]

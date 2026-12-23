@@ -11,6 +11,8 @@ pub enum Ink {
     Bar(i32, i32, i32),
     /// A checkbox, checked or not
     Check(bool),
+    /// The × that closes, centered on this height above the baseline
+    Cross(i32),
 }
 
 #[derive(Clone, PartialEq, Debug)]
@@ -49,6 +51,7 @@ impl Row {
 }
 
 pub const CHECK_SIZE: i32 = 34;
+pub const CROSS_SIZE: i32 = 46;
 pub const CARET_W: i32 = 22;
 pub const CARET_H: i32 = 4;
 /// Beyond this, one update of everything is cheaper than one for each row.
@@ -108,6 +111,14 @@ impl Canvas {
                 }
                 Ink::Bar(w, h, up) => {
                     (0..h).for_each(|y| (0..w).for_each(|x| dot(item.x + x, base - up + y)));
+                }
+                Ink::Cross(up) => {
+                    let n = CROSS_SIZE;
+                    for (x, y) in (0..n).flat_map(|y| (0..n).map(move |x| (x, y))) {
+                        if (x - y).abs() <= 3 || (x + y - (n - 1)).abs() <= 3 {
+                            dot(item.x + x, base - up - n / 2 + y);
+                        }
+                    }
                 }
                 Ink::Check(done) => {
                     let (n, line) = (CHECK_SIZE, 3);

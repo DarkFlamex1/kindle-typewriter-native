@@ -181,13 +181,18 @@ pub struct Editor {
     right: i32,
     from_y: i32,
     to_y: i32,
+    /// Space for a title above the first line. It scrolls away with the text.
+    title_h: i32,
+    /// False while the title is edited instead
+    pub active: bool,
 }
 
 impl Editor {
     /// The text goes between `from_y` and `to_y`.
-    pub fn new(text: &str, screen_width: i32, from_y: i32, to_y: i32) -> Editor {
+    pub fn new(text: &str, screen_width: i32, from_y: i32, to_y: i32, title_h: i32) -> Editor {
+        let right = screen_width - MARGIN;
         let mut e =
-            Editor { doc: Doc::new(text), top: (0, 0), goal: None, right: screen_width - MARGIN, from_y, to_y };
+            Editor { doc: Doc::new(text), top: (0, 0), goal: None, right, from_y, to_y, title_h, active: true };
         // Open at the end, with most of the page showing what came before.
         if e.follow() {
             let end = (e.doc.cursor().0, e.cursor_line().1);
@@ -197,12 +202,29 @@ impl Editor {
     }
 
     fn lines(&self, p: usize) -> Vec<Line> {
-        lines(&self.doc, p, p == self.doc.cursor().0, self.right)
+        lines(&self.doc, p, self.active && p == self.doc.cursor().0, self.right)
+    }
+
+    pub fn title_shown(&self) -> bool {
+        self.top == (0, 0)
+    }
+
+    /// Scrolls to the start. Returns whether that moved anything.
+    pub fn show_title(&mut self) -> bool {
+        std::mem::replace(&mut self.top, (0, 0)) != (0, 0)
+    }
+
+    pub fn on_first_line(&self) -> bool {
+        self.doc.cursor().0 == 0 && self.cursor_line().1 == 0
+    }
+
+    fn text_y(&self) -> i32 {
+        self.from_y + if self.title_shown() { self.title_h } else { 0 }
     }
 
     fn placed(&self) -> Vec<Placed> {
         let mut out = Vec::new();
-        let mut y = self.from_y;
+        let mut y = self.text_y();
         for p in self.top.0..self.doc.len() {
             let lines = self.lines(p);
             let count = lines.len();
@@ -220,11 +242,11 @@ impl Editor {
         out
     }
 
-    /// Rows that fill the whole height.
+    /// Rows that fill the whole height, except for the title.
     pub fn rows(&self) -> Vec<Row> {
         let placed = self.placed();
         let mut rows: Vec<Row> = placed.iter().map(|l| l.line.row(l.y)).collect();
-        let end = placed.last().map_or(self.from_y, |l| l.y + l.line.h);
+        let end = placed.last().map_or(self.text_y(), |l| l.y + l.line.h);
         rows.push(Row::new(end, self.to_y - end, 0));
         rows
     }
@@ -272,7 +294,7 @@ impl Editor {
             let lines = self.lines(p);
             let end = if p == from.0 { from.1.min(lines.len()) } else { lines.len() };
             for i in (0..end).rev() {
-                left -= lines[i].h;
+                left -= lines[i].h + if (p, i) == (0, 0) { self.title_h } else { 0 };
                 if left < 0 {
                     return top;
                 }
@@ -379,7 +401,7 @@ mod tests {
     const W: i32 = 700;
 
     fn editor(text: &str) -> Editor {
-        Editor::new(text, W, 100, 720)
+        Editor::new(text, W, 100, 720, 0)
     }
 
     fn shown(e: &Editor) -> Vec<String> {
@@ -463,6 +485,24 @@ mod tests {
         assert_eq!(seen, text);
         assert_eq!(e.doc.cursor(), cursor);
         assert!(e.caret().is_some());
+    }
+
+    #[test]
+    fn the_title_scrolls_with_the_text() {
+        let text: Vec<String> = (0..40).map(|i| format!("n{i}")).collect();
+        let mut e = Editor::new(&text.join("\n"), W, 100, 720, 120);
+        assert!(!e.title_shown());
+        assert_eq!(e.rows()[0].y, 100);
+        while e.scroll(false) {}
+        assert!(e.title_shown());
+        assert_eq!(e.rows()[0].y, 220);
+        let mut seen = shown(&e);
+        while e.scroll(true) {
+            let page = shown(&e);
+            assert_eq!(seen.last(), page.first());
+            seen.extend_from_slice(&page[1..]);
+        }
+        assert_eq!(seen, text);
     }
 
     #[test]

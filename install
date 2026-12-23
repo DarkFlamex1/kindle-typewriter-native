@@ -1,12 +1,25 @@
 #!/bin/sh
-# Builds the Kindle app and copies it to a Kindle mounted over USB.
+# Builds the Kindle app and copies it to a Kindle connected over USB.
 #   ./install [KINDLE] [KEYBOARD]
+# KINDLE is where it is mounted. Left out or empty, the Kindle is found by its
+# label, and mounted for as long as this takes if it isn't already.
 # KEYBOARD is the Bluetooth address to pair with, this laptop's if left out.
 set -e
 cd "$(dirname "$0")"
 TARGET=armv7-unknown-linux-musleabihf
-KINDLE=${1:-/run/media/$(id -un)/Kindle}
-[ -f "$KINDLE/system/version.txt" ] || { echo "No Kindle at $KINDLE. Mount it, or pass its path." >&2; exit 1; }
+KINDLE=$1
+if [ -z "$KINDLE" ]; then
+    DEVICE=$(lsblk -rpno NAME,LABEL | awk '$2 == "Kindle" {print $1; exit}')
+    [ -n "$DEVICE" ] || { echo "No Kindle found. Connect it over USB and unlock it, or pass its path." >&2; exit 1; }
+    KINDLE=$(findmnt -no TARGET "$DEVICE" | head -n 1)
+    if [ -z "$KINDLE" ]; then
+        udisksctl mount -b "$DEVICE"
+        MOUNTED=$DEVICE
+        trap 'udisksctl unmount -b "$MOUNTED"' EXIT
+        KINDLE=$(findmnt -no TARGET "$DEVICE" | head -n 1)
+    fi
+fi
+[ -f "$KINDLE/system/version.txt" ] || { echo "$KINDLE is not a Kindle." >&2; exit 1; }
 [ -w "$KINDLE" ] || { echo "$KINDLE is mounted read-only." >&2; exit 1; }
 (cd kindle && rustup run stable cargo build --release --target $TARGET)
 mkdir -p "$KINDLE/typewriter" "$KINDLE/writing"
@@ -19,3 +32,4 @@ else
 fi
 sync
 echo "Installed. Keyboard address: $(cat "$KINDLE/typewriter/keyboard.txt")"
+[ -z "$MOUNTED" ] || echo "You can unplug it once it is unmounted."

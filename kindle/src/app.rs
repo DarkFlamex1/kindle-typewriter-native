@@ -1,11 +1,11 @@
 //! The screens and what keys and taps do in them. Draws nothing itself: it
 //! describes the rows, so it can be tested on any computer.
 
-use crate::canvas::Row;
+use crate::canvas::{Ink, Item, Row, CROSS_SIZE};
 use crate::editor::{Editor, MARGIN};
 use crate::font::{width, Face};
 use crate::input::{Action, Gesture};
-use crate::store::{Saver, Store};
+use crate::store::{name_char, Saver, Store};
 use std::process::{Child, Command};
 use std::time::Duration;
 
@@ -13,6 +13,9 @@ use std::time::Duration;
 const TOP: i32 = 100;
 const FOOT: i32 = 60;
 const NOTE_H: i32 = 92;
+/// Height and baseline of the title of a note
+const TITLE: (i32, i32) = (124, 80);
+const LONGEST_TITLE: usize = 40;
 const CLOSE_W: i32 = 200;
 
 /// Saved at this pause in typing, and this often without one
@@ -34,6 +37,10 @@ pub enum Change {
 
 struct Note {
     name: String,
+    /// What is typed so far while the title is edited
+    title: Option<String>,
+    /// New, and still called after the date
+    unnamed: bool,
     editor: Editor,
     bar: bool,
     /// Follows the text only at pauses, to leave the panel to the letters
@@ -46,7 +53,6 @@ struct Note {
 
 enum View {
     Notes { names: Vec<String>, chosen: usize },
-    Naming(String),
     Note(Box<Note>),
 }
 
@@ -77,7 +83,7 @@ impl App {
             height: size.1 as i32,
             saver: Saver::start(store.clone()),
             store,
-            view: View::Naming(String::new()),
+            view: View::Notes { names: Vec::new(), chosen: 0 },
             message: None,
             keyboard: false,
             pair_command,
@@ -106,10 +112,19 @@ impl App {
             Ok(text) => {
                 self.message = None;
                 self.saver.opened(&name, &text);
-                let editor = Editor::new(&text, self.width, TOP, self.height - FOOT);
+                let editor = Editor::new(&text, self.width, TOP, self.height - FOOT, TITLE.0);
                 let (words, saved) = (editor.doc.words(), editor.doc.edits);
-                self.view =
-                    View::Note(Box::new(Note { name, editor, bar: false, words, saved, first_unsaved: 0, last_edit: 0 }));
+                self.view = View::Note(Box::new(Note {
+                    name,
+                    title: None,
+                    unnamed: false,
+                    editor,
+                    bar: false,
+                    words,
+                    saved,
+                    first_unsaved: 0,
+                    last_edit: 0,
+                }));
             }
             Err(e) => {
                 self.show_notes(Some(&name));
@@ -118,20 +133,45 @@ impl App {
         }
     }
 
-    fn create(&mut self) {
-        let View::Naming(name) = &self.view else { return };
-        let name = if name.trim().is_empty() { (self.today)() } else { name.clone() };
-        match self.store.create(&name) {
-            Ok(name) => self.open(name),
+    /// Opens a new note, ready to be named.
+    fn create(&mut self) -> Change {
+        match self.store.create(&(self.today)()) {
+            Ok(name) => {
+                self.open(name);
+                if let View::Note(note) = &mut self.view {
+                    note.unnamed = true;
+                    note.edit_title(String::new());
+                }
+            }
             Err(e) => {
                 self.show_notes(None);
-                self.message = Some(format!("Could not make {name}: {e}"));
+                self.message = Some(format!("Could not make a note: {e}"));
             }
+        }
+        Change::Flash
+    }
+
+    /// Ends editing the title and renames the file after it.
+    fn finish_title(&mut self) {
+        let View::Note(note) = &mut self.view else { return };
+        note.editor.active = true;
+        let Some(title) = note.title.take() else { return };
+        if title.is_empty() || title == note.name || !self.flush() {
+            return;
+        }
+        let View::Note(note) = &mut self.view else { return };
+        match self.store.rename(&note.name, &title) {
+            Ok(name) => {
+                self.saver.opened(&name, &note.editor.doc.to_text());
+                note.name = name;
+                note.unnamed = false;
+            }
+            Err(e) => self.message = Some(format!("Could not rename: {e}")),
         }
     }
 
     /// Puts the open note on the disk. False if that failed.
-    pub fn finish_note(&mut self) -> bool {
+    fn flush(&mut self) -> bool {
         let View::Note(note) = &mut self.view else { return true };
         if note.editor.doc.edits != note.saved || self.save_failed {
             note.saved = note.editor.doc.edits;
@@ -150,6 +190,21 @@ impl App {
                 false
             }
         }
+    }
+
+    /// Call before leaving a note. False if it couldn't be saved.
+    pub fn finish_note(&mut self) -> bool {
+        if !self.flush() {
+            return false;
+        }
+        self.finish_title();
+        if let View::Note(note) = &self.view {
+            // Opened by mistake, or not used after all
+            if note.unnamed && note.editor.doc.to_text().is_empty() {
+                self.store.remove_empty(&note.name);
+            }
+        }
+        true
     }
 
     fn back(&mut self) -> Change {
@@ -208,8 +263,7 @@ impl App {
 
     fn choose(&mut self, index: usize) -> Change {
         if index == 0 {
-            self.view = View::Naming(String::new());
-            return Change::Flash;
+            return self.create();
         }
         let View::Notes { names, .. } = &self.view else { return Change::None };
         let Some(name) = names.get(index - 1).cloned() else { return Change::None };
@@ -228,8 +282,7 @@ impl App {
                 if !self.finish_note() {
                     return Change::Shown;
                 }
-                self.view = View::Naming(String::new());
-                return Change::Flash;
+                return self.create();
             }
             _ => {}
         }
@@ -253,18 +306,18 @@ impl App {
                     _ => Change::Shown,
                 }
             }
-            View::Naming(name) => {
-                match action {
-                    Action::Char('\n') => {
-                        self.create();
-                        return Change::Flash;
-                    }
-                    Action::Char(c) if name.len() < 60 => name.push(c),
-                    Action::Backspace => drop(name.pop()),
-                    Action::DeleteWord => name.clear(),
-                    _ => return Change::None,
+            View::Note(note) if note.title.is_some() => {
+                if matches!(action, Action::Char('\n') | Action::Down | Action::Tab) {
+                    note.editor.doc.set_cursor((0, 0));
+                    note.bar = false;
+                    self.finish_title();
+                    return Change::Shown;
                 }
-                Change::Typed
+                note.title_key(action)
+            }
+            View::Note(note) if action == Action::Up && note.editor.on_first_line() => {
+                let name = note.name.clone();
+                note.edit_title(name)
             }
             View::Note(note) => note.key(action, now),
         }
@@ -286,7 +339,6 @@ impl App {
                         *chosen = to * per_page;
                         Change::Flash
                     }
-                    View::Naming(_) => Change::None,
                     View::Note(note) => {
                         if note.editor.scroll(forward) { Change::Flash } else { Change::None }
                     }
@@ -335,16 +387,21 @@ impl App {
                 let index = *chosen / per_page * per_page + row as usize;
                 self.choose(index)
             }
-            View::Naming(_) => {
-                self.create();
-                Change::Flash
-            }
             View::Note(note) if note.bar => {
                 note.bar = false;
                 Change::Shown
             }
             View::Note(_) if in_footer => Change::None,
-            View::Note(note) => {
+            View::Note(note) if note.editor.title_shown() && y < TOP + TITLE.0 => {
+                if note.title.is_some() {
+                    return Change::None;
+                }
+                let name = note.name.clone();
+                note.edit_title(name)
+            }
+            View::Note(_) => {
+                self.finish_title();
+                let View::Note(note) = &mut self.view else { return Change::None };
                 let before = note.editor.doc.edits;
                 note.editor.tap(x, y);
                 note.edited(before, now);
@@ -391,8 +448,14 @@ impl App {
 
     pub fn caret(&self) -> Option<(i32, i32)> {
         match &self.view {
-            View::Note(note) => note.editor.caret(),
-            View::Naming(name) => Some((MARGIN + width(Face::H3, name), TOP + 190)),
+            View::Note(note) => match &note.title {
+                None => note.editor.caret(),
+                Some(title) if note.editor.title_shown() => {
+                    let (face, text) = title_look(title, self.width - 2 * MARGIN);
+                    Some((MARGIN + width(face, &text), TOP + TITLE.1 + 22))
+                }
+                Some(_) => None,
+            },
             _ => None,
         }
     }
@@ -401,19 +464,16 @@ impl App {
         let mut rows = vec![self.bar()];
         let end = self.height - FOOT;
         match &self.view {
-            View::Note(note) => rows.extend(note.editor.rows()),
-            View::Naming(name) => {
-                let mut row = Row::new(TOP, 200, 170);
-                if name.is_empty() {
-                    row.text(MARGIN, Face::H3, &(self.today)());
-                } else {
-                    row.text(MARGIN, Face::H3, name);
+            View::Note(note) => {
+                if note.editor.title_shown() {
+                    let mut row = Row::new(TOP, TITLE.0, TITLE.1);
+                    // Until something is typed, the name it has now
+                    let title = note.title.as_ref().filter(|t| !t.is_empty()).unwrap_or(&note.name);
+                    let (face, text) = title_look(title, self.width - 2 * MARGIN);
+                    row.text(MARGIN, face, &text);
+                    rows.push(row);
                 }
-                rows.push(row);
-                let mut row = Row::new(TOP + 200, 80, 50);
-                row.text(MARGIN, Face::Ui, "Type a name for the note. Press Enter or tap here to start.");
-                rows.push(row);
-                rows.push(Row::new(TOP + 280, end - TOP - 280, 0));
+                rows.extend(note.editor.rows());
             }
             View::Notes { names, chosen } => {
                 let per_page = self.notes_per_page();
@@ -448,7 +508,9 @@ impl App {
         };
         row.text(MARGIN, Face::Bold, title);
         row.text((self.width - width(Face::Ui, "Refresh")) / 2, Face::Ui, "Refresh");
-        row.text(self.width - MARGIN - width(Face::H2, "×"), Face::H2, "×");
+        // The middle of the bar, without the line below it
+        let up = row.base - (TOP - 2) / 2;
+        row.items.push(Item { x: self.width - MARGIN - CROSS_SIZE, ink: Ink::Cross(up) });
         row.bar(0, self.width, 2, 62 - TOP + 2);
         row
     }
@@ -466,7 +528,6 @@ impl App {
                 };
                 (left, format!("{}.md", note.name))
             }
-            View::Naming(_) => (String::new(), String::new()),
             View::Notes { names, chosen } => {
                 let per_page = self.notes_per_page();
                 let pages = names.len() / per_page + 1;
@@ -495,6 +556,32 @@ impl App {
 }
 
 impl Note {
+    fn edit_title(&mut self, title: String) -> Change {
+        self.title = Some(title);
+        self.editor.active = false;
+        if self.editor.show_title() { Change::Flash } else { Change::Moved }
+    }
+
+    fn title_key(&mut self, action: Action) -> Change {
+        let Some(title) = &mut self.title else { return Change::None };
+        match action {
+            Action::Char(c) if title.chars().count() < LONGEST_TITLE => match name_char(c) {
+                Some(c) => title.push(c),
+                None => return Change::None,
+            },
+            Action::Backspace => drop(title.pop()),
+            Action::DeleteWord => title.clear(),
+            _ => return Change::None,
+        }
+        if self.editor.show_title() {
+            Change::Flash
+        } else if std::mem::take(&mut self.bar) {
+            Change::Shown
+        } else {
+            Change::Typed
+        }
+    }
+
     /// Starts the clock for saving. `before` is `edits` before the change.
     fn edited(&mut self, before: u64, now: i64) -> bool {
         if self.editor.doc.edits == before {
@@ -550,6 +637,12 @@ impl Note {
             Change::None
         }
     }
+}
+
+/// Long titles are smaller, so that they stay on one line.
+fn title_look(title: &str, most: i32) -> (Face, String) {
+    let face = [Face::H1, Face::H2, Face::H3].into_iter().find(|f| width(*f, title) <= most).unwrap_or(Face::Bold);
+    (face, fit(title, face, most))
 }
 
 /// Cut off with an ellipsis if it is wider than `most`.
