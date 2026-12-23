@@ -1,37 +1,41 @@
 //! A typewriter for MediaTek Kindles (Paperwhite 5 and later).
 //!
-//!   typewriter [--waveform a2|du] [--message TEXT] [--paired-file PATH]
+//!   typewriter [--waveform a2|du] [--notes DIR] [--buffers DIR]
+//!              [--pair-command COMMAND] [--paired-file PATH]
 //!   typewriter --bench            measure the panel, no keyboard needed
 //!   typewriter --simulate OUT.pgm < text
 
+mod app;
+mod canvas;
 mod doc;
+mod editor;
+mod font;
 mod input;
+mod markdown;
 mod screen;
+mod store;
 
-use doc::{changed_runs, Doc, BLANK};
-use input::{now_micros, Action, Device, Keymap, Kind};
-use screen::{Rect, Screen, A2, DU, GC16};
+use app::{App, Change};
+use canvas::{Canvas, Row};
+use editor::Editor;
+use font::Face;
+use input::{now_micros, Device, Finger, Keymap, Kind};
+use screen::{Screen, A2, DU};
 use std::collections::HashSet;
 use std::io::{self, Read};
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::Duration;
 
-const CELL_W: usize = 24;
-const CELL_H: usize = 48;
-const LINE_H: usize = 52;
-const MARGIN: usize = 60;
-const CARET_H: usize = 4;
-/// The caret appears when typing pauses. Drawn on every key, it would still be
-/// changing the pixels the next letter needs, and that letter would have to wait.
-const CARET_DELAY_MS: i32 = 600;
-static FONT: &[u8] = include_bytes!("font.bin");
+/// The caret appears when typing pauses. Drawn on every key, it would take
+/// panel time from the letters.
+const PAUSE_MICROS: i64 = 600_000;
 static STOP: AtomicBool = AtomicBool::new(false);
 /// When the program last made progress, for the watchdog.
 static ALIVE: AtomicI32 = AtomicI32::new(0);
 const STUCK_SECONDS: i32 = 15;
-const NO_KEYBOARD_SECONDS: i64 = 180;
-const HOLD_TO_CLOSE_MICROS: i64 = 1_000_000;
+/// The Kindle doesn't sleep while this runs, so don't stay open for nobody.
+const IDLE_MICROS: i64 = 600_000_000;
 
 fn alive() {
     ALIVE.store((now_micros() / 1_000_000) as i32, Ordering::Relaxed);
@@ -50,107 +54,13 @@ fn start_watchdog() {
     });
 }
 
-struct Paper {
-    screen: Screen,
-    waveform: u32,
-    cols: usize,
-    left: usize,
-    shown: Vec<u8>,
-    caret: Option<(usize, usize)>,
-}
-
-impl Paper {
-    fn new(screen: Screen, waveform: u32) -> Paper {
-        let cols = (screen.width - 2 * MARGIN) / CELL_W;
-        let rows = (screen.height - 2 * MARGIN) / LINE_H;
-        let left = (screen.width - cols * CELL_W) / 2;
-        Paper { screen, waveform, cols, left, shown: vec![BLANK; cols * rows], caret: None }
-    }
-
-    fn rows(&self) -> usize {
-        self.shown.len() / self.cols
-    }
-
-    fn draw_run(&mut self, cells: &[u8], (row, from, to): (usize, usize, usize)) -> Rect {
-        for col in from..to {
-            let glyph = (cells[row * self.cols + col].clamp(0x20, 0x7E) - 0x20) as usize * CELL_W * CELL_H;
-            let (x, y) = (self.left + col * CELL_W, MARGIN + row * LINE_H);
-            self.screen.blit(x, y, CELL_W, &FONT[glyph..glyph + CELL_W * CELL_H]);
-        }
-        Rect {
-            top: (MARGIN + row * LINE_H) as u32,
-            left: (self.left + from * CELL_W) as u32,
-            width: ((to - from) * CELL_W) as u32,
-            height: CELL_H as u32,
-        }
-    }
-
-    /// Bring the panel in line with `cells`. Returns the markers of the updates.
-    fn show(&mut self, cells: Vec<u8>, flash: bool) -> io::Result<Vec<u32>> {
-        let mut markers = Vec::new();
-        if flash {
-            self.caret = None;
-            let all = self.screen.full();
-            self.screen.fill(all, 255);
-            for row in 0..self.rows() {
-                self.draw_run(&cells, (row, 0, self.cols));
-            }
-            markers.push(self.screen.update(all, GC16, true)?);
-        } else {
-            for run in changed_runs(&self.shown, &cells, self.cols) {
-                let rect = self.draw_run(&cells, run);
-                markers.push(self.screen.update(rect, self.waveform, false)?);
-            }
-        }
-        self.shown = cells;
-        Ok(markers)
-    }
-
-    /// The caret sits in the gap below the letters, so it never shares pixels
-    /// with them and hiding it can't hold up a letter.
-    fn set_caret(&mut self, at: Option<(usize, usize)>) -> io::Result<()> {
-        if self.caret == at {
-            return Ok(());
-        }
-        for (pos, value) in [(self.caret, 255), (at, 0)] {
-            if let Some((col, row)) = pos {
-                let rect = Rect {
-                    top: (MARGIN + row * LINE_H + CELL_H) as u32,
-                    left: (self.left + col * CELL_W) as u32,
-                    width: CELL_W as u32,
-                    height: CARET_H as u32,
-                };
-                self.screen.fill(rect, value);
-                self.screen.update(rect, self.waveform, false)?;
-            }
-        }
-        self.caret = at;
-        Ok(())
-    }
-
-    /// One line in the bottom margin, clear of the text. Empty removes it.
-    fn status(&mut self, text: &str) -> io::Result<()> {
-        let rect = Rect {
-            top: (self.screen.height - CELL_H - 8) as u32,
-            left: self.left as u32,
-            width: (self.cols * CELL_W) as u32,
-            height: CELL_H as u32,
-        };
-        self.screen.fill(rect, 255);
-        for (i, c) in text.bytes().take(self.cols).enumerate() {
-            let glyph = (c.clamp(0x20, 0x7E) - 0x20) as usize * CELL_W * CELL_H;
-            let x = self.left + i * CELL_W;
-            self.screen.blit(x, rect.top as usize, CELL_W, &FONT[glyph..glyph + CELL_W * CELL_H]);
-        }
-        self.screen.update(rect, DU, false)?;
-        Ok(())
-    }
-
-    fn message(&mut self, text: &str) -> io::Result<()> {
-        let mut doc = Doc::new(self.cols, self.rows());
-        text.bytes().for_each(|c| doc.insert(c));
-        self.show(doc.view().cells, true)?;
-        Ok(())
+/// The name of a note without a name.
+fn today() -> String {
+    unsafe {
+        let now = libc::time(std::ptr::null_mut());
+        let mut t: libc::tm = std::mem::zeroed();
+        libc::localtime_r(&now, &mut t);
+        format!("{}-{:02}-{:02}", t.tm_year + 1900, t.tm_mon + 1, t.tm_mday)
     }
 }
 
@@ -198,10 +108,10 @@ extern "C" fn on_signal(_: libc::c_int) {
     STOP.store(true, Ordering::Relaxed);
 }
 
-fn run(mut paper: Paper, message: &str, paired_file: Option<String>, test_input: Option<&str>) -> io::Result<()> {
+fn run(mut canvas: Canvas, mut app: App, paired_file: Option<String>, test_input: Option<&str>) -> io::Result<()> {
     let samples: Samples = Default::default();
     let (tx, rx) = mpsc::channel::<(u32, i64, i64)>();
-    let (waiter, sink) = (paper.screen.waiter(), samples.clone());
+    let (waiter, sink) = (canvas.screen.waiter(), samples.clone());
     std::thread::spawn(move || {
         for (marker, pressed, sent) in rx {
             if waiter.wait(marker).is_ok() {
@@ -210,72 +120,71 @@ fn run(mut paper: Paper, message: &str, paired_file: Option<String>, test_input:
         }
     });
     unsafe {
-        // The waiter thread is already running, so only the typing loop gets
-        // real-time priority.
-        let param: libc::sched_param = {
-            let mut p: libc::sched_param = std::mem::zeroed();
-            p.sched_priority = 20;
-            p
-        };
+        // The waiting and saving threads are already running, so only the
+        // typing loop gets real-time priority. RESET_ON_FORK keeps it from the
+        // pairing script too.
+        const RESET_ON_FORK: libc::c_int = 0x4000_0000;
+        let mut param: libc::sched_param = std::mem::zeroed();
+        param.sched_priority = 20;
         // Raw calls, because musl's wrappers always fail. 0 means this thread.
-        libc::syscall(libc::SYS_sched_setscheduler, 0, libc::SCHED_FIFO, &param.sched_priority as *const i32);
+        let policy = libc::SCHED_FIFO | RESET_ON_FORK;
+        libc::syscall(libc::SYS_sched_setscheduler, 0, policy, &param.sched_priority as *const i32);
         let handler = on_signal as extern "C" fn(libc::c_int) as libc::sighandler_t;
         libc::signal(libc::SIGTERM, handler);
         libc::signal(libc::SIGINT, handler);
     }
 
-    let mut doc = Doc::new(paper.cols, paper.rows());
+    let size = (canvas.screen.width, canvas.screen.height);
     let mut keymap = Keymap::default();
+    let mut finger = Finger::default();
     let mut devices = Vec::new();
     scan(test_input, &mut devices);
-    let mut finger_down: Option<i64> = None;
-    let opened = now_micros();
-    let (mut started, mut connected) = (false, false);
     let mut scanned = now_micros();
-    let mut saved = 0;
-    paper.message(message)?;
-    println!("waiting for a keyboard");
+    let (mut last_typed, mut last_input) = (0, now_micros());
+    let mut measured = 0;
+    canvas.flash(app.rows())?;
+    println!("ready");
 
-    while !STOP.load(Ordering::Relaxed) {
+    while !STOP.load(Ordering::Relaxed) && !app.closed {
         alive();
+        let now = now_micros();
         let has_keyboard = devices.iter().any(|d| d.kind == Kind::Keyboard);
-        if started && has_keyboard != connected {
-            // Without this the page just looks frozen.
-            paper.status(if has_keyboard { "" } else { "Keyboard disconnected. Tap to close." })?;
-        }
-        connected = has_keyboard;
-        if finger_down.is_some_and(|t| now_micros() - t >= HOLD_TO_CLOSE_MICROS) {
-            println!("closed by holding");
-            break;
-        }
-        if has_keyboard && !started {
-            started = true;
-            println!("keyboard found after {:.1}s", (now_micros() - opened) as f64 / 1e6);
-            if let Some(path) = &paired_file {
+        let mut change = app.set_keyboard(has_keyboard);
+        if change != Change::None {
+            last_input = now;
+            println!("keyboard {}", if has_keyboard { "connected" } else { "disconnected" });
+            if let (true, Some(path)) = (has_keyboard, &paired_file) {
                 let _ = std::fs::write(path, "");
             }
-            paper.show(doc.view().cells, true)?;
         }
-        if !started && now_micros() - opened > NO_KEYBOARD_SECONDS * 1_000_000 {
-            println!("no keyboard came");
+        if !app.has_keyboard() && now - last_input > IDLE_MICROS {
+            println!("closed because nobody is here");
             break;
         }
+        let paused = now - last_typed >= PAUSE_MICROS;
+        let ticked = app.tick(now, paused);
+        change = if ticked > change { ticked } else { change };
+        if change != Change::None {
+            canvas.show(app.rows(), DU)?;
+        }
+        if paused && !canvas.has_caret() {
+            canvas.set_caret(app.caret())?;
+        }
+
+        let timeout = if !paused {
+            ((last_typed + PAUSE_MICROS - now) / 1000 + 1) as i32
+        } else if app.unsaved() {
+            250
+        } else {
+            1000
+        };
         let mut fds: Vec<libc::pollfd> =
             devices.iter().map(|d| libc::pollfd { fd: d.fd, events: libc::POLLIN, revents: 0 }).collect();
-        let caret_due = started && paper.caret.is_none();
-        let timeout = match (finger_down, caret_due) {
-            (Some(_), _) => 100,
-            (None, true) => CARET_DELAY_MS,
-            (None, false) => 1000,
-        };
         let ready = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as _, timeout) };
-        if ready == 0 && caret_due && finger_down.is_none() {
-            let cursor = doc.view().cursor;
-            paper.set_caret(Some(cursor))?;
-        } else if ready == 0 {
+        if ready == 0 {
             let samples = samples.lock().unwrap();
-            if samples.len() > saved {
-                saved = samples.len();
+            if samples.len() > measured {
+                measured = samples.len();
                 save_latency(&samples);
             }
         }
@@ -289,7 +198,7 @@ fn run(mut paper: Paper, message: &str, paired_file: Option<String>, test_input:
         }
 
         let mut first: Option<i64> = None;
-        let mut refresh = false;
+        let mut change = Change::None;
         let mut gone = HashSet::new();
         for (d, _) in devices.iter().zip(&fds).filter(|(_, f)| f.revents != 0) {
             let Some(events) = d.read() else {
@@ -297,36 +206,24 @@ fn run(mut paper: Paper, message: &str, paired_file: Option<String>, test_input:
                 continue;
             };
             for e in events {
-                match (d.kind, e.kind) {
-                    (Kind::Keyboard, input::EV_KEY) => match keymap.key(e.code, e.value) {
-                        Some(Action::Quit) => STOP.store(true, Ordering::Relaxed),
-                        Some(Action::Refresh) => refresh = true,
-                        Some(action) => {
-                            first.get_or_insert(e.micros());
-                            match action {
-                                Action::Char(b'\t') => (0..4).for_each(|_| doc.insert(b' ')),
-                                Action::Char(c) => doc.insert(c),
-                                Action::Backspace => doc.backspace(),
-                                _ => doc.delete_word(),
-                            }
-                        }
-                        None => {}
-                    },
-                    (Kind::Touch, input::EV_ABS) if e.code == input::ABS_MT_TRACKING_ID => {
-                        println!("finger {}", if e.value >= 0 { "down" } else { "up" });
-                        finger_down = (e.value >= 0).then_some(e.micros());
-                        // With a keyboard, a stray tap must not lose the text.
-                        if e.value >= 0 && !connected {
-                            println!("closed by a tap");
-                            STOP.store(true, Ordering::Relaxed);
-                        }
-                    }
+                let new = match (d.kind, e.kind) {
+                    (Kind::Keyboard, input::EV_KEY) => keymap.key(e.code, e.value).map(|action| {
+                        first.get_or_insert(e.micros());
+                        app.key(action, now_micros())
+                    }),
+                    (Kind::Touch, _) => finger.event(d, &e, size).map(|gesture| {
+                        println!("{gesture:?}");
+                        app.gesture(gesture, now_micros())
+                    }),
                     (Kind::Power, input::EV_KEY) if e.code == input::KEY_POWER && e.value == 1 => {
                         println!("closed by the power button");
                         STOP.store(true, Ordering::Relaxed);
+                        None
                     }
-                    _ => {}
-                }
+                    _ => None,
+                };
+                change = new.filter(|n| *n > change).unwrap_or(change);
+                last_input = now_micros();
             }
         }
         if !gone.is_empty() {
@@ -335,42 +232,63 @@ fn run(mut paper: Paper, message: &str, paired_file: Option<String>, test_input:
             // A key held at that moment never gets its release.
             keymap = Keymap::default();
         }
-        if refresh {
-            paper.show(doc.view().cells, true)?;
-        } else if let Some(pressed) = first {
-            let view = doc.view();
-            let markers = paper.show(view.cells, view.turned)?;
-            let sent = now_micros();
-            paper.set_caret(None)?;
-            if let Some(&marker) = markers.last() {
-                let _ = tx.send((marker, pressed, sent));
-            }
+        if app.closed {
+            break;
+        }
+        let markers = match change {
+            Change::None => continue,
+            Change::Typed | Change::Moved => canvas.show(app.rows(), canvas.waveform)?,
+            Change::Shown => canvas.show(app.rows(), DU)?,
+            Change::Flash => canvas.flash(app.rows())?,
+        };
+        let sent = now_micros();
+        if change == Change::Typed {
+            last_typed = sent;
+            canvas.set_caret(None)?;
+        } else {
+            canvas.set_caret(app.caret())?;
+        }
+        if let (Some(&marker), Some(pressed)) = (markers.last(), first) {
+            let _ = tx.send((marker, pressed, sent));
         }
     }
 
+    if !app.finish_note() {
+        println!("closed without saving everything");
+    }
+    app.stop_pairing();
     save_latency(&samples.lock().unwrap());
-    paper.screen.clear()
+    canvas.screen.clear()
 }
 
-fn bench(mut paper: Paper) -> io::Result<()> {
-    let text: Vec<u8> = b"the quick brown fox jumps over the lazy dog. ".repeat(3)[..paper.cols * 2].to_vec();
-    let waiter = paper.screen.waiter();
-    let blank = vec![BLANK; paper.shown.len()];
-    paper.message("Measuring the screen.\n\nThis takes under a minute. It goes back to the home screen by itself.")?;
+fn bench(mut canvas: Canvas) -> io::Result<()> {
+    let text = "the quick brown fox jumps over the lazy dog. ";
+    let (width, height) = (canvas.screen.width as i32, canvas.screen.height as i32);
+    let waiter = canvas.screen.waiter();
+    let page = |lines: &[&str]| {
+        let mut rows: Vec<Row> = Vec::new();
+        for (i, line) in lines.iter().enumerate() {
+            let mut row = Row::new(100 + i as i32 * 62, 62, 44);
+            row.text(84, Face::Body, line);
+            rows.push(row);
+        }
+        let end = 100 + lines.len() as i32 * 62;
+        rows.insert(0, Row::new(0, 100, 0));
+        rows.push(Row::new(end, height - end, 0));
+        rows
+    };
+    canvas.flash(page(&["Measuring the screen.", "It goes back to the home screen by itself."]))?;
     std::thread::sleep(Duration::from_secs(2));
     let mut failed = 0;
     for (name, waveform) in [("A2", A2), ("DU", DU)] {
-        println!("measuring {name}");
-        paper.waveform = waveform;
-        paper.show(blank.clone(), true)?;
+        println!("measuring {name}, {width} pixels wide");
+        canvas.flash(page(&["", "", ""]))?;
         std::thread::sleep(Duration::from_secs(1));
 
-        let mut cells = blank.clone();
         let (mut call, mut done) = (Vec::new(), Vec::new());
-        for (i, &c) in text.iter().enumerate() {
-            cells[i] = c;
+        for i in 1..=text.len() {
             let start = now_micros();
-            let markers = paper.show(cells.clone(), false)?;
+            let markers = canvas.show(page(&[&text[..i], "", ""]), waveform)?;
             call.push(now_micros() - start);
             if let Some(&m) = markers.last() {
                 match waiter.wait(m) {
@@ -395,10 +313,9 @@ fn bench(mut paper: Paper) -> io::Result<()> {
         let reader = std::thread::spawn(move || {
             rx.iter().filter_map(|(m, t)| waiter.wait(m).ok().map(|_| now_micros() - t)).collect::<Vec<_>>()
         });
-        for (i, &c) in text.iter().enumerate() {
-            cells[3 * paper.cols + i] = c;
+        for i in 1..=text.len() {
             let start = now_micros();
-            if let Some(&m) = paper.show(cells.clone(), false)?.last() {
+            if let Some(&m) = canvas.show(page(&[text, "", &text[..i]]), waveform)?.last() {
                 let _ = tx.send((m, start));
             }
             alive();
@@ -408,19 +325,22 @@ fn bench(mut paper: Paper) -> io::Result<()> {
         summary(&format!("{name} at 20 keys/s, finished"), reader.join().unwrap());
         std::thread::sleep(Duration::from_secs(2));
     }
-    paper.screen.clear()
+    canvas.screen.clear()
 }
 
 fn main() -> io::Result<()> {
     let mut args = std::env::args().skip(1);
-    let (mut waveform, mut message) = (A2, "Waiting for a keyboard.".to_string());
-    let (mut paired_file, mut simulate, mut benchmark) = (None, None, false);
+    let mut waveform = A2;
+    let (mut notes, mut buffers) = ("writing".to_string(), "buffers".to_string());
+    let (mut paired_file, mut pair_command, mut simulate, mut benchmark) = (None, None, None, false);
     let (mut test_input, mut fake_screen) = (None, None);
     while let Some(arg) = args.next() {
         let mut value = || args.next().ok_or(io::Error::new(io::ErrorKind::InvalidInput, format!("{arg} needs a value")));
         match arg.as_str() {
             "--waveform" => waveform = if value()? == "du" { DU } else { A2 },
-            "--message" => message = value()?.replace("\\n", "\n"),
+            "--notes" => notes = value()?,
+            "--buffers" => buffers = value()?,
+            "--pair-command" => pair_command = Some(value()?),
             "--paired-file" => paired_file = Some(value()?),
             "--simulate" => simulate = Some(value()?),
             // For tests: read events from pipes in this folder, and draw to a file.
@@ -431,25 +351,30 @@ fn main() -> io::Result<()> {
         }
     }
     if let Some(out) = simulate {
-        let mut paper = Paper::new(Screen::simulated(1236, 1648), waveform);
-        paper.screen.clear()?;
-        let mut doc = Doc::new(paper.cols, paper.rows());
-        let mut text = Vec::new();
-        io::stdin().read_to_end(&mut text)?;
-        for c in text {
-            doc.insert(c);
-            let view = doc.view();
-            paper.show(view.cells, view.turned)?;
+        let mut text = String::new();
+        io::stdin().read_to_string(&mut text)?;
+        let mut canvas = Canvas::new(Screen::simulated(1236, 1648), waveform);
+        let mut editor = Editor::new("", 1236, 0, 1648);
+        let start = now_micros();
+        for c in text.chars() {
+            editor.doc.insert(c);
+            editor.follow();
+            canvas.show(editor.rows(), waveform)?;
         }
-        let cursor = doc.view().cursor;
-        paper.set_caret(Some(cursor))?;
-        return paper.screen.save_pgm(&out);
+        println!("{} us per key", (now_micros() - start) / text.chars().count().max(1) as i64);
+        canvas.set_caret(editor.caret())?;
+        return canvas.screen.save_pgm(&out);
     }
     start_watchdog();
     let screen = match fake_screen {
         Some(file) => Screen::fake(&file)?,
         None => Screen::open("/dev/fb0")?,
     };
-    let paper = Paper::new(screen, waveform);
-    if benchmark { bench(paper) } else { run(paper, &message, paired_file, test_input.as_deref()) }
+    let size = (screen.width, screen.height);
+    let canvas = Canvas::new(screen, waveform);
+    if benchmark {
+        return bench(canvas);
+    }
+    let store = store::Store::open(&notes, &buffers)?;
+    run(canvas, App::new(size, store, pair_command, today), paired_file, test_input.as_deref())
 }

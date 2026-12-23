@@ -10,8 +10,14 @@ import unittest
 
 APP = pathlib.Path(__file__).parents[1] / "kindle/target/release/typewriter"
 WIDTH, HEIGHT = 1236, 1648
-EV_KEY, EV_ABS, TRACKING_ID = 1, 3, 0x39
-KEY_Q, KEY_CTRL, KEY_H, KEY_I, KEY_POWER = 16, 29, 35, 23, 116
+EV_SYN, EV_KEY, EV_ABS = 0, 1, 3
+X, Y, TRACKING_ID = 0x35, 0x36, 0x39
+KEY_ESC, KEY_ENTER, KEY_CTRL, KEY_SHIFT, KEY_Q, KEY_L, KEY_POWER = 1, 28, 29, 42, 16, 38, 116
+UP, LEFT = 103, 105
+LETTERS = {c: 16 + i for i, c in enumerate("qwertyuiop")} | {c: 30 + i for i, c in enumerate("asdfghjkl")}
+LETTERS |= {c: 44 + i for i, c in enumerate("zxcvbnm")} | {" ": 57, "\n": KEY_ENTER, "-": 12, "[": 26, "]": 27}
+CLOSE, REFRESH, BACK, TOP, MIDDLE = (1150, 50), (618, 50), (150, 50), (600, 30), (600, 900)
+NEW_NOTE, FIRST_NOTE = (300, 140), (300, 232)
 
 
 class Pipe:
@@ -31,7 +37,9 @@ class Pipe:
             self.fd = None
 
 
-class AppTest(unittest.TestCase):
+class Case(unittest.TestCase):
+    options = []
+
     def setUp(self):
         self.dir = pathlib.Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, self.dir)
@@ -39,11 +47,15 @@ class AppTest(unittest.TestCase):
         self.touch, self.power = self.add("event1-touch"), self.add("event0-power")
         log = open(self.dir / "log", "w")
         self.addCleanup(log.close)
-        self.app = subprocess.Popen([APP, "--test-input", self.dir / "input", "--fake-screen", self.dir / "screen"],
-                                    stdout=log, stderr=log, cwd=self.dir)
+        self.log = log
+        self.start()
+
+    def start(self, count=1):
+        self.app = subprocess.Popen([APP, "--test-input", self.dir / "input", "--fake-screen", self.dir / "screen",
+                                     *self.options], stdout=self.log, stderr=self.log, cwd=self.dir)
         self.addCleanup(self.app.wait)
         self.addCleanup(self.app.kill)
-        self.wait_log("waiting for a keyboard")
+        self.wait_log("ready", count)
 
     def add(self, name):
         pipe = Pipe(self.dir / "input" / name)
@@ -61,7 +73,7 @@ class AppTest(unittest.TestCase):
 
     def connect(self, count=1):
         keyboard = self.add("event2-keyboard")
-        self.wait_log("as Keyboard", count)
+        self.wait_log("keyboard connected", count)
         time.sleep(0.1)
         return keyboard
 
@@ -76,65 +88,185 @@ class AppTest(unittest.TestCase):
             device.send(EV_KEY, code, 0)
         time.sleep(0.2)
 
-    def finger(self, seconds):
-        self.touch.send(EV_ABS, TRACKING_ID, 7)
-        time.sleep(seconds)
-        self.touch.send(EV_ABS, TRACKING_ID, -1)
+    def write(self, device, text):
+        self.type(device, *(LETTERS[c] for c in text))
+
+    def chord(self, device, modifier, code):
+        device.send(EV_KEY, modifier, 1)
+        self.type(device, code)
+        device.send(EV_KEY, modifier, 0)
+
+    def drag(self, start, end):
+        for code, value in ((TRACKING_ID, 7), (X, start[0]), (Y, start[1])):
+            self.touch.send(EV_ABS, code, value)
+        self.touch.send(EV_SYN, 0, 0)
+        time.sleep(0.05)
+        for code, value in ((X, end[0]), (Y, end[1]), (TRACKING_ID, -1)):
+            self.touch.send(EV_ABS, code, value)
+        self.touch.send(EV_SYN, 0, 0)
+        time.sleep(0.25)
+
+    def tap(self, at):
+        self.drag(at, at)
 
     def ink(self, top, bottom):
         return (self.dir / "screen").read_bytes()[top * WIDTH:bottom * WIDTH].count(0)
 
-    def assert_closed(self, reason):
-        self.assertEqual(self.app.wait(3), 0)
-        self.assertIn(reason, self.output())
+    def note(self, name):
+        return self.dir / "writing" / f"{name}.md"
+
+    def wait_note(self, name, text):
+        end = time.time() + 8
+        while not self.note(name).exists() or self.note(name).read_text() != text:
+            self.assertLess(time.time(), end, f"{list((self.dir / 'writing').iterdir())}\n{self.output()}")
+            time.sleep(0.05)
+
+    def new_note(self, keyboard, name):
+        self.tap(NEW_NOTE)
+        self.write(keyboard, name + "\n")
+
+    def assert_closed(self):
+        self.assertEqual(self.app.wait(5), 0, self.output())
+        self.assertEqual(list((self.dir / "buffers").iterdir()), [], "a buffer is left")
 
     def assert_running(self):
         time.sleep(0.4)
         self.assertIsNone(self.app.poll(), self.output())
 
-    def test_tap_closes_while_waiting(self):
-        self.finger(0.05)
-        self.assert_closed("closed by a tap")
 
-    def test_tap_closes_after_the_keyboard_is_lost(self):
+class AppTest(Case):
+    def test_a_note_is_saved_while_it_is_open(self):
         keyboard = self.connect()
-        self.type(keyboard, KEY_H, KEY_I)
-        self.assertGreater(self.ink(0, 200), 0)
-        self.assertEqual(self.ink(HEIGHT - 60, HEIGHT), 0)
-        self.disconnect(keyboard)
-        self.assertGreater(self.ink(HEIGHT - 60, HEIGHT), 0, "no message about the lost keyboard")
-        self.assert_running()
-        self.finger(0.05)
-        self.assert_closed("closed by a tap")
+        self.new_note(keyboard, "day")
+        self.write(keyboard, "hello world")
+        self.wait_note("day", "hello world")
+        self.assertIsNone(self.app.poll())
+        self.assertTrue((self.dir / "buffers/day.md").read_text().endswith("\nhello world"))
+
+    def test_steady_typing_is_saved_too(self):
+        keyboard = self.connect()
+        self.new_note(keyboard, "day")
+        end = time.time() + 6.5
+        while time.time() < end:
+            self.write(keyboard, "a")
+        self.assertGreater(len(self.note("day").read_text()), 5)
+
+    def test_killing_it_loses_nothing(self):
+        keyboard = self.connect()
+        self.new_note(keyboard, "day")
+        self.write(keyboard, "hello")
+        self.wait_note("day", "hello")
+        self.app.kill()
+        self.app.wait()
+        self.note("day").write_text("")  # as after a power cut in the middle of a save
+        self.start(2)
+        self.assertEqual(self.note("day").read_text(), "hello")
+        self.assertIn('recovered "day"', self.output())
+
+    def test_closing_saves_the_last_letters(self):
+        keyboard = self.connect()
+        for close in (lambda: self.chord(keyboard, KEY_CTRL, KEY_Q), lambda: self.type(self.power, KEY_POWER),
+                      lambda: (self.tap(TOP), self.tap(CLOSE)), lambda: self.app.terminate()):
+            self.new_note(keyboard, "x")
+            self.write(keyboard, "last")
+            close()
+            self.assert_closed()
+            newest = max((self.dir / "writing").iterdir(), key=lambda p: p.stat().st_mtime_ns)
+            self.assertEqual(newest.read_text(), "last")
+            newest.unlink()
+            self.start(self.output().count("ready") + 1)
+            time.sleep(0.2)
+
+    def test_the_bar_opens_and_goes_back(self):
+        keyboard = self.connect()
+        self.new_note(keyboard, "day")
+        self.write(keyboard, "hi")
+        self.assertEqual(self.ink(0, 100), 0)
+        self.tap(TOP)
+        self.assertGreater(self.ink(0, 100), 1000)
+        self.tap(MIDDLE)
+        self.assertEqual(self.ink(0, 100), 0)
+        self.tap(TOP)
+        self.write(keyboard, "g")
+        self.assertEqual(self.ink(0, 100), 0, "typing closes the bar")
+        self.tap(TOP)
+        self.tap(BACK)
+        self.assertEqual(self.note("day").read_text(), "hig")
+        self.tap(FIRST_NOTE)
+        self.write(keyboard, "h")
+        self.wait_note("day", "high")
+
+    def test_close_from_the_notes(self):
+        self.tap(CLOSE)
+        self.assert_closed()
+
+    def test_checkboxes(self):
+        keyboard = self.connect()
+        self.new_note(keyboard, "list")
+        self.write(keyboard, "- [ ] one\ntwo\n\nend")
+        self.wait_note("list", "- [ ] one\n- [ ] two\nend")
+        self.tap((100, 190))
+        self.wait_note("list", "- [ ] one\n- [x] two\nend")
+        self.type(keyboard, UP, UP)
+        self.chord(keyboard, KEY_CTRL, KEY_ENTER)
+        self.wait_note("list", "- [x] one\n- [x] two\nend")
+
+    def test_refresh_changes_no_pixels(self):
+        keyboard = self.connect()
+        self.new_note(keyboard, "day")
+        self.write(keyboard, "- [ ] one\nbig red dog\n\nend")
+        self.type(keyboard, UP, LEFT, LEFT)
+        self.write(keyboard, "new")
+        self.tap(TOP)
+        time.sleep(1)
+        before = (self.dir / "screen").read_bytes()
+        self.tap(REFRESH)
+        time.sleep(1)
+        self.assertEqual((self.dir / "screen").read_bytes(), before)
+
+    def test_swipes_turn_pages(self):
+        self.note("long").write_text("\n".join(f"line {i}" for i in range(80)))
+        keyboard = self.connect()
+        self.tap(CLOSE)
+        self.assert_closed()
+        self.start(2)
+        self.tap(FIRST_NOTE)
+        last = (self.dir / "screen").read_bytes()
+        self.drag((600, 400), (600, 1200))
+        self.assertNotEqual((self.dir / "screen").read_bytes(), last)
+        time.sleep(0.3)
+        self.write(keyboard, "x")
+        self.wait_note("long", "\n".join(f"line {i}" for i in range(80)) + "x")
 
     def test_text_survives_a_reconnect(self):
         keyboard = self.connect()
-        self.type(keyboard, KEY_H)
-        before = self.ink(0, 105)
+        self.new_note(keyboard, "day")
+        self.write(keyboard, "h")
         self.disconnect(keyboard)
-        keyboard = self.connect(2)
-        self.type(keyboard, KEY_H)
-        self.assertEqual(self.ink(0, 105), 2 * before)
-        self.assertEqual(self.ink(HEIGHT - 60, HEIGHT), 0, "message still there")
-
-    def test_only_a_long_touch_closes_while_typing(self):
-        keyboard = self.connect()
-        self.type(keyboard, KEY_H)
-        self.finger(0.1)
         self.assert_running()
-        self.finger(1.4)
-        self.assert_closed("closed by holding")
+        keyboard = self.connect(2)
+        self.write(keyboard, "i")
+        self.wait_note("day", "hi")
 
-    def test_power_button_closes_after_the_keyboard_is_lost(self):
-        self.disconnect(self.connect())
-        self.type(self.power, KEY_POWER)
-        self.assert_closed("closed by the power button")
-
-    def test_ctrl_q(self):
+    def test_a_note_without_a_name_gets_the_date(self):
         keyboard = self.connect()
-        keyboard.send(EV_KEY, KEY_CTRL, 1)
-        self.type(keyboard, KEY_Q)
-        self.assert_closed("")
+        self.tap(NEW_NOTE)
+        self.tap(MIDDLE)
+        self.write(keyboard, "a")
+        self.wait_note(time.strftime("%Y-%m-%d"), "a")
+
+
+class PairTest(Case):
+    options = ["--pair-command", "sh -c 'sleep 0.3; echo pairing $(ls paired)' >>pair.log", "--paired-file", "paired"]
+
+    def test_tapping_the_footer_pairs_again(self):
+        time.sleep(1.5)
+        (self.dir / "paired").write_text("")
+        self.tap((300, HEIGHT - 30))
+        time.sleep(1)
+        self.assertEqual((self.dir / "pair.log").read_text().split(), ["pairing", "pairing"])
+        self.connect()
+        self.assertTrue((self.dir / "paired").exists())
 
 
 if __name__ == "__main__":

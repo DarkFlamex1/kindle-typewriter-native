@@ -1,5 +1,7 @@
 #!/bin/sh
 # Builds the Kindle app and copies it to a Kindle mounted over USB.
+#   ./install [KINDLE] [KEYBOARD]
+# KEYBOARD is the Bluetooth address to pair with, this laptop's if left out.
 set -e
 cd "$(dirname "$0")"
 TARGET=armv7-unknown-linux-musleabihf
@@ -7,10 +9,13 @@ KINDLE=${1:-/run/media/$(id -un)/Kindle}
 [ -f "$KINDLE/system/version.txt" ] || { echo "No Kindle at $KINDLE. Mount it, or pass its path." >&2; exit 1; }
 [ -w "$KINDLE" ] || { echo "$KINDLE is mounted read-only." >&2; exit 1; }
 (cd kindle && rustup run stable cargo build --release --target $TARGET)
-mkdir -p "$KINDLE/typewriter"
+mkdir -p "$KINDLE/typewriter" "$KINDLE/writing"
 cp device/typewriter/*.sh "kindle/target/$TARGET/release/typewriter" "$KINDLE/typewriter/"
 cp device/documents/*.sh "$KINDLE/documents/"
-# The address the Kindle pairs with.
-bluetoothctl show | awk '/^Controller/ {print $2; exit}' >"$KINDLE/typewriter/keyboard.txt"
+if [ -n "$2" ]; then
+    echo "$2" >"$KINDLE/typewriter/keyboard.txt"
+else
+    bluetoothctl show | awk '/^Controller/ {print $2; exit}' >"$KINDLE/typewriter/keyboard.txt"
+fi
 sync
 echo "Installed. Keyboard address: $(cat "$KINDLE/typewriter/keyboard.txt")"
